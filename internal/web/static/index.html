@@ -36,6 +36,11 @@
     </div>
   </header>
 
+  <div id="boot-loader" class="boot-loader" role="status" aria-live="polite">
+    <span class="boot-spinner" aria-hidden="true"></span>
+    <span>Loading AgentForge…</span>
+  </div>
+
   <section id="auth-view" class="auth-shell" hidden aria-labelledby="auth-title">
     <div class="panel auth-card">
       <div class="panel-head">
@@ -80,7 +85,16 @@
     </div>
   </section>
 
-  <main id="main" class="layout" hidden>
+  <main id="main" class="layout" data-mobile-tab="compose" hidden>
+    <nav id="mobile-nav" class="mobile-nav" aria-label="Console sections">
+      <button type="button" class="mobile-nav-btn" data-mobile-tab="compose" aria-selected="true">New Job</button>
+      <button type="button" class="mobile-nav-btn" data-mobile-tab="jobs" aria-selected="false">
+        <span>Jobs</span>
+        <span class="count-pill" id="mobile-jobs-count">0</span>
+      </button>
+      <button type="button" class="mobile-nav-btn" data-mobile-tab="detail" aria-selected="false">Detail</button>
+    </nav>
+
     <section class="panel composer" aria-labelledby="composer-title">
       <div class="panel-head">
         <h2 id="composer-title">New job</h2>
@@ -192,7 +206,10 @@
           <button type="submit" class="btn primary small">Create key</button>
         </form>
         <div id="new-key-reveal" class="key-reveal" hidden>
-          <p><strong>Copy your new API key now</strong> — it will not be shown again:</p>
+          <div class="key-reveal-head">
+            <p><strong>Copy your new API key now</strong> — it will not be shown again:</p>
+            <button type="button" class="btn ghost small" id="copy-key-btn">Copy</button>
+          </div>
           <code id="new-key-value"></code>
         </div>
         <div id="keys-list" class="keys-list"></div>

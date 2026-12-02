@@ -23,6 +23,7 @@
     adminOpen: false,
     adminTab: 'users',
     adminJobStatus: '',
+    mobileTab: 'compose',
   };
   let detailRefs = null;
 
@@ -129,7 +130,22 @@
     $('#credit-badge').classList.toggle('is-low', known && n <= 0);
   }
 
+  function hideBootLoader() {
+    const loader = $('#boot-loader');
+    if (loader) loader.hidden = true;
+  }
+
+  function setMobileTab(tab) {
+    if (tab !== 'compose' && tab !== 'jobs' && tab !== 'detail') tab = 'compose';
+    state.mobileTab = tab;
+    $('#main').setAttribute('data-mobile-tab', tab);
+    $$('#mobile-nav .mobile-nav-btn').forEach((btn) => {
+      btn.setAttribute('aria-selected', btn.dataset.mobileTab === tab ? 'true' : 'false');
+    });
+  }
+
   function enterLoggedOut() {
+    hideBootLoader();
     closeStream();
     state.user = null;
     state.adminOpen = false;
@@ -138,6 +154,7 @@
     state.selectedJobId = null;
     state.selectedJob = null;
     clearDetail();
+    document.body.classList.remove('modal-open');
     $('#user-bar').hidden = true;
     $('#admin-btn').hidden = true;
     $('#admin-view').hidden = true;
@@ -147,6 +164,7 @@
   }
 
   function enterLoggedIn(user) {
+    hideBootLoader();
     state.user = user;
     $('#auth-view').hidden = true;
     $('#user-bar').hidden = false;
@@ -364,6 +382,7 @@
     try {
       const job = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ templateId: t.id, prompt, repoUrl: values.repoUrl || '' }) });
       if (job && job.id) {
+        $$('#dynamic-fields [data-field]').forEach((el) => { el.value = ''; });
         mergeJob(job);
         renderJobs();
         selectJob(job.id);
@@ -420,6 +439,8 @@
     for (const job of jobs) frag.append(jobCard(job));
     $('#job-list').replaceChildren(frag);
     $('#jobs-count').textContent = String(jobs.length);
+    const mCount = $('#mobile-jobs-count');
+    if (mCount) mCount.textContent = String(jobs.length);
     $('#jobs-empty').hidden = !(state.jobsLoaded && jobs.length === 0);
   }
 
@@ -465,6 +486,10 @@
     state.selectedJobId = id;
     state.selectedJob = state.jobs.find((j) => j.id === id) || null;
     updateSelection();
+    if (window.innerWidth <= 900) {
+      setMobileTab('detail');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
     closeStream();
     if (!same) {
       if (state.selectedJob) renderDetail(state.selectedJob, Array.isArray(state.selectedJob.logs) ? state.selectedJob.logs : []);
@@ -577,8 +602,14 @@
     }, job.parentJobId || '');
     const parentWrap = h('span', { hidden: !job.parentJobId }, h('span', { class: 'k' }, 'based on '), parentBtn);
 
+    const mobileBackBtn = h('button', {
+      type: 'button', class: 'btn ghost small mobile-back-btn',
+      on: { click: () => setMobileTab('jobs') },
+    }, '← Jobs');
+
     const head = h('div', { class: 'detail-head' },
       h('div', {},
+        mobileBackBtn,
         h('div', { class: 'detail-title' },
           h('h2', { id: 'detail-title', text: job.id }),
           status),
@@ -803,6 +834,7 @@
         body: JSON.stringify({ parentJobId: r.id, prompt }),
       });
       if (job && job.id) {
+        r.iterateInput.value = '';
         mergeJob(job);
         renderJobs();
         selectJob(job.id);
@@ -904,8 +936,14 @@
 
   function openAccountModal(tab = 'keys') {
     $('#account-modal').hidden = false;
+    document.body.classList.add('modal-open');
     $('#new-key-reveal').hidden = true;
     switchModalTab(tab);
+  }
+
+  function closeAccountModal() {
+    $('#account-modal').hidden = true;
+    document.body.classList.remove('modal-open');
   }
 
   function switchModalTab(tab) {
@@ -1210,12 +1248,28 @@
     $$('#admin-job-filters button').forEach((b) => b.addEventListener('click', () => loadAdminJobs(b.dataset.status)));
     $('#keys-btn').addEventListener('click', () => openAccountModal('keys'));
     $('#credit-badge').addEventListener('click', () => openAccountModal('ledger'));
-    $('#modal-close').addEventListener('click', () => { $('#account-modal').hidden = true; });
+    $('#modal-close').addEventListener('click', closeAccountModal);
     $('#modal-tab-keys').addEventListener('click', () => switchModalTab('keys'));
     $('#modal-tab-ledger').addEventListener('click', () => switchModalTab('ledger'));
     $('#new-key-form').addEventListener('submit', createKey);
+    $('#copy-key-btn').addEventListener('click', async () => {
+      const val = $('#new-key-value').textContent;
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        showToast('API key copied to clipboard.', 'success');
+      } catch (_) {
+        showToast('Copy failed — select and copy manually.', 'error');
+      }
+    });
     $('#account-modal').addEventListener('click', (e) => {
-      if (e.target === $('#account-modal')) $('#account-modal').hidden = true;
+      if (e.target === $('#account-modal')) closeAccountModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !$('#account-modal').hidden) closeAccountModal();
+    });
+    $$('#mobile-nav .mobile-nav-btn').forEach((btn) => {
+      btn.addEventListener('click', () => setMobileTab(btn.dataset.mobileTab));
     });
 
     $('#job-form').addEventListener('submit', submitJob);

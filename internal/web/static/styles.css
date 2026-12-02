@@ -93,42 +93,9 @@ code { font-family: var(--mono); font-size: .86em; }
 .brand-text strong { font-size: 16px; letter-spacing: -.01em; }
 .brand-text small { color: var(--faint); font-size: 11px; letter-spacing: .09em; text-transform: uppercase; }
 
-.tenant-switcher { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.tenant-btn {
-  display: inline-flex; align-items: baseline; gap: 7px;
-  padding: 7px 12px;
-  background: var(--panel-2);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  color: var(--muted);
-  font-size: 12.5px; font-weight: 600;
-  cursor: pointer;
-  transition: border-color .15s, color .15s, background .15s;
-}
-.tenant-btn code { color: var(--faint); font-size: 10.5px; font-weight: 500; }
-.tenant-btn:hover { color: var(--text); border-color: #364056; }
-.tenant-btn[aria-pressed="true"] {
-  color: var(--accent-hot);
-  border-color: rgba(245, 165, 36, .55);
-  background: rgba(245, 165, 36, .1);
-  box-shadow: 0 0 0 1px rgba(245, 165, 36, .12) inset;
-}
-.tenant-btn[aria-pressed="true"] code { color: var(--accent); }
-
-.custom-key { display: inline-flex; gap: 6px; align-items: center; }
-.custom-key input {
-  width: 172px; padding: 7px 11px;
-  background: var(--bg-soft); border: 1px solid var(--line);
-  border-radius: 999px; color: var(--text); font-size: 12.5px;
-  transition: border-color .15s, box-shadow .15s;
-}
-.custom-key input::placeholder { color: var(--faint); }
-.custom-key input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(245, 165, 36, .15); }
-
 .credit-badge {
-  margin-left: auto;
   display: inline-flex; align-items: center; gap: 8px;
-  padding: 8px 14px;
+  padding: 7px 13px;
   background: linear-gradient(180deg, rgba(245, 165, 36, .13), rgba(245, 165, 36, .06));
   border: 1px solid rgba(245, 165, 36, .32);
   border-radius: 999px;
@@ -261,21 +228,22 @@ code { font-family: var(--mono); font-size: .86em; }
 
 .submit-btn {
   width: 100%; margin-top: 16px;
-  display: flex; align-items: center; justify-content: center; gap: 10px;
   padding: 12px 16px;
   font-size: 14px; font-weight: 700;
 }
-.submit-btn .cost {
+.btn .cost {
   font-weight: 600; font-size: 11.5px;
   padding: 2px 8px; border-radius: 999px;
   background: rgba(0, 0, 0, .18);
   border: 1px solid rgba(0, 0, 0, .18);
 }
-.submit-btn:disabled { opacity: .55; cursor: not-allowed; }
+.submit-btn:disabled, .btn:disabled { opacity: .55; cursor: not-allowed; }
 
 .btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 9px 14px; font-size: 13px; line-height: 1.2;
   border: 1px solid transparent; border-radius: 9px;
-  cursor: pointer; font-weight: 600;
+  cursor: pointer; font-weight: 600; text-decoration: none; white-space: nowrap;
   transition: background .15s, border-color .15s, color .15s, transform .1s;
 }
 .btn:active { transform: translateY(1px); }
@@ -571,7 +539,8 @@ code { font-family: var(--mono); font-size: .86em; }
   transition: border-color .15s;
 }
 .iterate-input:focus { outline: none; border-color: var(--accent); }
-.iterate-btn { align-self: flex-start; }
+.iterate-btn { align-self: flex-start; padding: 10px 16px; font-size: 13.5px; font-weight: 700; }
+.mobile-back-btn { display: none; margin-bottom: 10px; }
 
 .preview-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .preview-frame {
@@ -670,10 +639,23 @@ code { font-family: var(--mono); font-size: .86em; }
   content: ""; flex: 1; height: 1px; background: var(--line);
 }
 .oauth-btn {
-  width: 100%; justify-content: center; gap: 8px;
+  width: 100%; padding: 11px 16px; gap: 9px;
   text-decoration: none;
 }
-.oauth-btn svg { width: 17px; height: 17px; }
+.oauth-btn svg { width: 18px; height: 18px; flex: none; }
+
+body.modal-open { overflow: hidden; }
+.boot-loader {
+  min-height: calc(100vh - 80px);
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  color: var(--muted); font-size: 13.5px;
+}
+.boot-spinner {
+  width: 16px; height: 16px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--accent);
+  animation: spin .75s linear infinite;
+}
+.mobile-nav { display: none; }
 
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 90;
@@ -701,6 +683,7 @@ code { font-family: var(--mono); font-size: .86em; }
   border: 1px solid rgba(245, 165, 36, .45);
   border-radius: 9px; font-size: 12.5px;
 }
+.key-reveal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .key-reveal code {
   display: block; margin-top: 6px; padding: 7px 9px;
   background: #06080c; border-radius: 6px;
@@ -796,29 +779,76 @@ code { font-family: var(--mono); font-size: .86em; }
   .layout { grid-template-columns: 300px minmax(0, 1fr); }
   .workspace { grid-template-columns: minmax(0, 1fr); }
   .composer { position: static; }
-  .jobs { max-height: 340px; }
+  .jobs { max-height: 360px; }
   .detail { min-height: 360px; }
 }
 
-@media (max-width: 860px) {
-  .topbar { padding: 12px 16px; gap: 10px 14px; }
-  .credit-badge { margin-left: 0; }
-  .tenant-switcher { order: 3; width: 100%; }
-  .custom-key { flex: 1; }
-  .custom-key input { width: 100%; }
-  .layout { grid-template-columns: minmax(0, 1fr); padding: 14px 14px 32px; gap: 14px; }
-  .jobs { max-height: 380px; }
-  .detail-head { padding: 15px 16px 12px; }
-  .detail-body { padding: 14px 16px 18px; }
-  .preview-frame iframe { height: 340px; }
-  .log { max-height: 240px; }
+@media (max-width: 900px) {
+  .layout { grid-template-columns: minmax(0, 1fr); padding: 14px 14px 36px; gap: 14px; }
+  .mobile-nav {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    padding: 4px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    position: sticky; top: 72px; z-index: 30;
+  }
+  .mobile-nav-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 9px 10px; border: 0; border-radius: 8px;
+    background: transparent; color: var(--muted);
+    font-size: 13px; font-weight: 650; cursor: pointer;
+    min-height: 38px;
+  }
+  .mobile-nav-btn[aria-selected="true"] {
+    background: var(--panel-3); color: var(--accent-hot);
+    box-shadow: 0 0 0 1px rgba(245, 165, 36, .35) inset;
+  }
+  .layout[data-mobile-tab="compose"] .workspace { display: none; }
+  .layout[data-mobile-tab="jobs"] .composer,
+  .layout[data-mobile-tab="jobs"] .detail { display: none; }
+  .layout[data-mobile-tab="detail"] .composer,
+  .layout[data-mobile-tab="detail"] .jobs { display: none; }
+  .jobs { max-height: none; }
+  .mobile-back-btn { display: inline-flex; }
 }
 
-@media (max-width: 480px) {
+@media (max-width: 760px) {
+  .topbar { padding: 11px 14px; gap: 10px 12px; }
   .brand-text small { display: none; }
-  .tenant-btn code { display: none; }
-  .template-list { gap: 6px; }
-  .composer { padding: 16px; }
+  .user-bar { width: 100%; margin-left: 0; gap: 8px; }
+  .user-pill { max-width: 165px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .credit-badge { padding: 6px 11px; }
+  .mobile-nav { top: 108px; }
+  .detail-head { padding: 14px 15px 12px; }
+  .detail-body { padding: 14px 15px 18px; }
+  .preview-frame iframe { height: 320px; }
+  .log { max-height: 240px; }
+  .field input, .field textarea, .iterate-input, .key-create-form input, .admin-inline-form input {
+    font-size: 16px;
+  }
+  .admin-shell { padding: 14px 14px 36px; }
+  .admin-panel { padding: 16px; }
+  .admin-head-actions { width: 100%; }
+  .admin-head-actions .btn { flex: 1; }
+  .admin-tabs { max-width: none; }
+  .admin-user-row { flex-direction: column; align-items: stretch; }
+  .admin-controls { flex-direction: column; align-items: stretch; }
+  .admin-inline-form { width: 100%; }
+  .admin-delta, .admin-reason, .admin-space { width: auto; flex: 1; min-width: 0; }
+  .admin-table th, .admin-table td { white-space: nowrap; }
+  .admin-prompt-cell { white-space: normal; min-width: 220px; }
+}
+
+@media (max-width: 600px) {
+  .modal-backdrop { align-items: end; padding: 0; }
+  .modal-card {
+    max-width: none; max-height: 88vh;
+    border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+    padding: 18px 16px 24px;
+  }
+  .key-create-form { flex-direction: column; }
+  .auth-card { padding: 20px 18px; }
   .detail-title h2 { font-size: 13px; }
   .preview-frame iframe { height: 280px; }
 }
