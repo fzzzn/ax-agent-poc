@@ -45,7 +45,7 @@ type Runner interface {
 
 // ompScript waits for workspace seeding when AF_SEED=1, extracts the seed into /workspace,
 // runs the agent in /workspace, tees its log, and records the exit code for polling.
-const ompScript = `mkdir -p /workspace/.ax; if [ "${AF_SEED:-0}" = "1" ]; then i=0; while [ ! -f /tmp/af-seed.ready ]; do i=$((i+1)); [ "$i" -gt 600 ] && exit 1; sleep 0.2; done; base64 -d /tmp/af-seed.b64 | tar -C /workspace -xzf - || exit 1; rm -f /tmp/af-seed.b64 /tmp/af-seed.ready; fi; cd /workspace; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
+const ompScript = `mkdir -p /workspace/.ax; if [ "${AF_SEED:-0}" = "1" ]; then i=0; while [ ! -f /tmp/af-seed/seed.ready ]; do i=$((i+1)); [ "$i" -gt 600 ] && exit 1; sleep 0.2; done; base64 -d /tmp/af-seed/seed.b64 | tar -C /workspace -xzf - || exit 1; rm -f /tmp/af-seed/seed.b64 /tmp/af-seed/seed.ready; fi; cd /workspace; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
 
 // CLIRunner talks to the sandbox fleet through the ax binary.
 type CLIRunner struct {
@@ -283,7 +283,7 @@ func (c *CLIRunner) seedWorkspace(ctx context.Context, atespace, name string, ar
 
 	var initErr error
 	for attempt := 0; attempt < 10; attempt++ {
-		if _, initErr = c.ssh(ctx, atespace, name, "rm -f /tmp/af-seed.ready && : > /tmp/af-seed.b64"); initErr == nil {
+		if _, initErr = c.ssh(ctx, atespace, name, "mkdir -p /tmp/af-seed && chmod 0777 /tmp/af-seed && rm -f /tmp/af-seed/seed.ready && : > /tmp/af-seed/seed.b64 && chmod 0644 /tmp/af-seed/seed.b64"); initErr == nil {
 			break
 		}
 		select {
@@ -303,13 +303,13 @@ func (c *CLIRunner) seedWorkspace(ctx context.Context, atespace, name string, ar
 			end = len(encoded)
 		}
 		chunk := encoded[offset:end]
-		cmd := fmt.Sprintf("printf '%%s' '%s' >> /tmp/af-seed.b64", chunk)
+		cmd := fmt.Sprintf("printf '%%s' '%s' >> /tmp/af-seed/seed.b64", chunk)
 		if _, err := c.ssh(ctx, atespace, name, cmd); err != nil {
 			return fmt.Errorf("axclient: upload seed chunk: %w", err)
 		}
 	}
 
-	if _, err := c.ssh(ctx, atespace, name, "touch /tmp/af-seed.ready"); err != nil {
+	if _, err := c.ssh(ctx, atespace, name, "touch /tmp/af-seed/seed.ready && chmod 0644 /tmp/af-seed/seed.ready"); err != nil {
 		return fmt.Errorf("axclient: signal seed ready: %w", err)
 	}
 	return nil
