@@ -7,13 +7,14 @@ COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /ax-agent ./cmd/server
 
 FROM alpine:3.22
-RUN apk add --no-cache ca-certificates tar kubectl \
+RUN apk add --no-cache ca-certificates tar \
     && adduser -D -u 1000 agentforge \
     && mkdir -p /data \
     && chown -R agentforge:agentforge /data
 
-# The ax CLI is deliberately not baked in: mount it or add it in a derived layer:
-#   COPY --from=ghcr.io/google/ax/ax:latest /usr/local/bin/ax /usr/local/bin/ax
+# Copy the static `ax` CLI into the build context before building:
+#   cp ~/.local/bin/ax bin/ax
+COPY --chmod=755 bin/ax /usr/local/bin/ax
 COPY --from=build /ax-agent /usr/local/bin/ax-agent
 
 USER agentforge
