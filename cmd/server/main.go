@@ -49,6 +49,12 @@ func run(logger *slog.Logger) error {
 	signupCredits := envIntAllowZero("SIGNUP_CREDITS", 10)
 	sessionTTLHours := envInt("SESSION_TTL_HOURS", 168)
 	defaultAtespace := env("AX_ATESPACE", "default")
+	var adminEmails []string
+	for _, e := range strings.Split(os.Getenv("ADMIN_EMAILS"), ",") {
+		if trimmed := strings.TrimSpace(e); trimmed != "" {
+			adminEmails = append(adminEmails, trimmed)
+		}
+	}
 
 	maxConcurrent := envInt("MAX_CONCURRENT_JOBS", 2)
 	timeout := time.Duration(envInt("JOB_TIMEOUT_SEC", 180)) * time.Second
@@ -76,7 +82,11 @@ func run(logger *slog.Logger) error {
 		SignupCredits:   signupCredits,
 		SessionTTL:      time.Duration(sessionTTLHours) * time.Hour,
 		DefaultAtespace: defaultAtespace,
+		AdminEmails:     adminEmails,
 	})
+	if err := authSvc.EnsureAdmins(ctx); err != nil {
+		return fmt.Errorf("ensure admins: %w", err)
+	}
 
 	var redirectURL string
 	if publicURL != "" {

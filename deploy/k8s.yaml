@@ -33,6 +33,7 @@ stringData:
   S3_SECRET_ACCESS_KEY: ""
   GITHUB_CLIENT_ID: ""
   GITHUB_CLIENT_SECRET: ""
+  ADMIN_EMAILS: ""
 
 ---
 apiVersion: apps/v1

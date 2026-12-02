@@ -191,3 +191,57 @@ func TestGitHubOAuthAndUpsert(t *testing.T) {
 		t.Fatalf("UpsertGitHubUser 2 = %+v, %v", u2, err)
 	}
 }
+
+func TestAdminBootstrapCreditsAndRoles(t *testing.T) {
+	ctx := context.Background()
+	svc := openTestService(t)
+
+	// First registered user becomes admin automatically.
+	first, err := svc.Register(ctx, "first@example.com", "password123", "First")
+	if err != nil || first.Role != "admin" {
+		t.Fatalf("first user = %+v, %v (want role=admin)", first, err)
+	}
+	second, err := svc.Register(ctx, "second@example.com", "password123", "Second")
+	if err != nil || second.Role != "user" {
+		t.Fatalf("second user = %+v, %v (want role=user)", second, err)
+	}
+
+	// Cannot demote the last admin.
+	userRole := "user"
+	if _, err := svc.UpdateUserAdmin(ctx, first.ID, &userRole, nil); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("demote last admin = %v, want ErrLastAdmin", err)
+	}
+
+	// Adjust credits (+15, -5, and underflow check).
+	updated, err := svc.AdjustCredits(ctx, second.ID, 15, "promo")
+	if err != nil || updated.Credits != 25 {
+		t.Fatalf("AdjustCredits(+15) = %+v, %v", updated, err)
+	}
+	if _, err := svc.AdjustCredits(ctx, second.ID, -100, "too_much"); !errors.Is(err, ErrInsufficientCredits) {
+		t.Fatalf("AdjustCredits(-100) = %v, want ErrInsufficientCredits", err)
+	}
+
+	// Promote second to admin and change atespace, then demote first.
+	adminRole := "admin"
+	space := "pro-tier"
+	promoted, err := svc.UpdateUserAdmin(ctx, second.ID, &adminRole, &space)
+	if err != nil || promoted.Role != "admin" || promoted.Atespace != "pro-tier" {
+		t.Fatalf("UpdateUserAdmin = %+v, %v", promoted, err)
+	}
+	if _, err := svc.UpdateUserAdmin(ctx, first.ID, &userRole, nil); err != nil {
+		t.Fatalf("demote first after second promoted: %v", err)
+	}
+
+	users, err := svc.ListUsers(ctx, 50)
+	if err != nil || len(users) != 2 {
+		t.Fatalf("ListUsers = %+v, %v", users, err)
+	}
+	ledger, err := svc.ListAllLedger(ctx, 50)
+	if err != nil || len(ledger) < 3 {
+		t.Fatalf("ListAllLedger = %d, %v", len(ledger), err)
+	}
+	stats, err := svc.GetAdminStats(ctx)
+	if err != nil || stats.TotalUsers != 2 || stats.AdminUsers != 1 || stats.TotalCredits != 35 {
+		t.Fatalf("GetAdminStats = %+v, %v", stats, err)
+	}
+}

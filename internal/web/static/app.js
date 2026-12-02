@@ -20,6 +20,9 @@
     jobsSeq: 0,
     detailSeq: 0,
     submitting: false,
+    adminOpen: false,
+    adminTab: 'users',
+    adminJobStatus: '',
   };
   let detailRefs = null;
 
@@ -129,12 +132,15 @@
   function enterLoggedOut() {
     closeStream();
     state.user = null;
+    state.adminOpen = false;
     state.jobs = [];
     state.jobsLoaded = false;
     state.selectedJobId = null;
     state.selectedJob = null;
     clearDetail();
     $('#user-bar').hidden = true;
+    $('#admin-btn').hidden = true;
+    $('#admin-view').hidden = true;
     $('#main').hidden = true;
     $('#account-modal').hidden = true;
     $('#auth-view').hidden = false;
@@ -144,7 +150,10 @@
     state.user = user;
     $('#auth-view').hidden = true;
     $('#user-bar').hidden = false;
-    $('#main').hidden = false;
+    $('#admin-btn').hidden = user.role !== 'admin';
+    $('#admin-btn').setAttribute('aria-pressed', state.adminOpen ? 'true' : 'false');
+    $('#main').hidden = state.adminOpen;
+    $('#admin-view').hidden = !state.adminOpen;
     $('#user-identity').textContent = user.email || user.name || 'Signed in';
     setCredits(user.credits);
     const storageLabel = user.storageBackend ? ` · storage ${user.storageBackend}` : '';
@@ -993,11 +1002,212 @@
     }
   }
 
+  function setAdminView(open) {
+    if (!state.user || state.user.role !== 'admin') open = false;
+    state.adminOpen = open;
+    $('#admin-btn').setAttribute('aria-pressed', open ? 'true' : 'false');
+    $('#main').hidden = open;
+    $('#admin-view').hidden = !open;
+    if (open) refreshAdmin();
+  }
+
+  function switchAdminTab(tab) {
+    state.adminTab = tab;
+    $('#admin-tab-users').setAttribute('aria-selected', tab === 'users' ? 'true' : 'false');
+    $('#admin-tab-jobs').setAttribute('aria-selected', tab === 'jobs' ? 'true' : 'false');
+    $('#admin-tab-ledger').setAttribute('aria-selected', tab === 'ledger' ? 'true' : 'false');
+    $('#admin-users-pane').hidden = tab !== 'users';
+    $('#admin-jobs-pane').hidden = tab !== 'jobs';
+    $('#admin-ledger-pane').hidden = tab !== 'ledger';
+    if (tab === 'users') loadAdminUsers();
+    else if (tab === 'jobs') loadAdminJobs(state.adminJobStatus);
+    else loadAdminLedger();
+  }
+
+  function refreshAdmin() {
+    loadAdminStats();
+    switchAdminTab(state.adminTab);
+  }
+
+  async function loadAdminStats() {
+    const box = $('#admin-stats');
+    try {
+      const s = await api('/api/admin/stats');
+      const cards = [
+        { k: 'Users', v: `${s.users.totalUsers} (${s.users.adminUsers} admin)` },
+        { k: 'Total Credits', v: String(s.users.totalCredits) },
+        { k: 'Jobs', v: `${s.jobs.total} (${s.jobs.running} running · ${s.jobs.failed} failed)` },
+        { k: 'Runtime', v: `${s.dbDialect} · ${s.storageBackend}` },
+      ];
+      box.replaceChildren(...cards.map((c) => h('div', { class: 'stat-card' },
+        h('span', { class: 'stat-k', text: c.k }),
+        h('strong', { class: 'stat-v', text: c.v }))));
+    } catch (err) {
+      box.replaceChildren(h('p', { class: 'form-error' }, err.message));
+    }
+  }
+
+  async function loadAdminUsers() {
+    const box = $('#admin-users-list');
+    box.replaceChildren(h('p', { class: 'preview-hint' }, 'Loading users…'));
+    try {
+      const users = await api('/api/admin/users');
+      box.replaceChildren();
+      for (const u of users) {
+        const deltaInput = h('input', { type: 'number', placeholder: '+10 or -5', class: 'admin-delta' });
+        const reasonInput = h('input', { type: 'text', placeholder: 'Reason (optional)', class: 'admin-reason' });
+        const spaceInput = h('input', { type: 'text', value: u.atespace || 'default', class: 'admin-space' });
+
+        const creditForm = h('form', {
+          class: 'admin-inline-form',
+          on: {
+            submit: async (ev) => {
+              ev.preventDefault();
+              const delta = Number(deltaInput.value);
+              if (!Number.isInteger(delta) || delta === 0) {
+                showToast('Enter a non-zero integer credit delta.', 'error');
+                return;
+              }
+              try {
+                await api(`/api/admin/users/${encodeURIComponent(u.id)}/credits`, {
+                  method: 'POST',
+                  body: JSON.stringify({ delta, reason: reasonInput.value.trim() }),
+                });
+                showToast(`Adjusted ${u.email} by ${delta > 0 ? '+' : ''}${delta} credits.`, 'success');
+                loadAdminUsers();
+                loadAdminStats();
+                if (state.user && state.user.id === u.id) loadMe();
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+          },
+        }, deltaInput, reasonInput, h('button', { type: 'submit', class: 'btn primary small' }, 'Apply'));
+
+        const roleBtn = h('button', {
+          type: 'button',
+          class: 'btn ghost small',
+          on: {
+            click: async () => {
+              const nextRole = u.role === 'admin' ? 'user' : 'admin';
+              try {
+                await api(`/api/admin/users/${encodeURIComponent(u.id)}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({ role: nextRole }),
+                });
+                showToast(`${u.email} is now ${nextRole}.`, 'success');
+                loadAdminUsers();
+                loadAdminStats();
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+          },
+        }, u.role === 'admin' ? 'Revoke admin' : 'Make admin');
+
+        const spaceForm = h('form', {
+          class: 'admin-inline-form',
+          on: {
+            submit: async (ev) => {
+              ev.preventDefault();
+              try {
+                await api(`/api/admin/users/${encodeURIComponent(u.id)}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({ atespace: spaceInput.value.trim() }),
+                });
+                showToast(`Updated atespace for ${u.email}.`, 'success');
+                loadAdminUsers();
+              } catch (err) {
+                showToast(err.message, 'error');
+              }
+            },
+          },
+        }, spaceInput, h('button', { type: 'submit', class: 'btn ghost small' }, 'Save space'));
+
+        box.append(h('div', { class: 'admin-user-row' },
+          h('div', { class: 'admin-user-meta' },
+            h('div', { class: 'admin-user-top' },
+              h('strong', { text: u.email }),
+              h('span', { class: 'pill', 'data-status': u.role === 'admin' ? 'running' : 'completed', text: u.role }),
+              h('span', { class: 'count-pill', text: `${u.credits} cr` })),
+            h('small', { text: `${u.name || '—'} · ${u.jobCount} jobs · joined ${fmtDate(u.createdAt)}` })),
+          h('div', { class: 'admin-controls' }, creditForm, spaceForm, roleBtn)));
+      }
+    } catch (err) {
+      box.replaceChildren(h('p', { class: 'form-error' }, err.message));
+    }
+  }
+
+  async function loadAdminJobs(status = '') {
+    state.adminJobStatus = status;
+    $$('#admin-job-filters button').forEach((b) => {
+      b.setAttribute('aria-pressed', b.dataset.status === status ? 'true' : 'false');
+    });
+    const box = $('#admin-jobs-list');
+    box.replaceChildren(h('p', { class: 'preview-hint' }, 'Loading jobs…'));
+    try {
+      const q = status ? `?status=${encodeURIComponent(status)}` : '';
+      const list = await api(`/api/admin/jobs${q}`);
+      if (!list.length) {
+        box.replaceChildren(h('p', { class: 'preview-hint' }, 'No matching jobs.'));
+        return;
+      }
+      box.replaceChildren(h('table', { class: 'admin-table' },
+        h('thead', {}, h('tr', {},
+          h('th', {}, 'Job'), h('th', {}, 'User'), h('th', {}, 'Template'),
+          h('th', {}, 'Status'), h('th', {}, 'Prompt'), h('th', {}, 'Duration'))),
+        h('tbody', {}, ...list.map((j) => {
+          const pill = h('span', { class: 'pill' });
+          paintPill(pill, j.status);
+          return h('tr', {},
+            h('td', {}, h('code', { text: j.id })),
+            h('td', { text: j.userEmail || j.userId }),
+            h('td', {}, h('code', { text: j.templateId })),
+            h('td', {}, pill),
+            h('td', { class: 'admin-prompt-cell', text: snippet(j.prompt, 90) }),
+            h('td', { text: durationOf(j) }));
+        }))));
+    } catch (err) {
+      box.replaceChildren(h('p', { class: 'form-error' }, err.message));
+    }
+  }
+
+  async function loadAdminLedger() {
+    const box = $('#admin-ledger-list');
+    box.replaceChildren(h('p', { class: 'preview-hint' }, 'Loading ledger…'));
+    try {
+      const list = await api('/api/admin/ledger');
+      box.replaceChildren();
+      if (!list.length) {
+        box.append(h('p', { class: 'preview-hint' }, 'No transactions yet.'));
+        return;
+      }
+      for (const e of list) {
+        const sign = e.delta > 0 ? `+${e.delta}` : String(e.delta);
+        box.append(h('div', { class: 'ledger-row' },
+          h('span', { class: `ledger-delta ${e.delta > 0 ? 'pos' : 'neg'}`, text: sign }),
+          h('div', { class: 'ledger-meta' },
+            h('strong', { text: `${e.userEmail} · ${e.reason}` }),
+            h('small', { text: [e.jobId, fmtDate(e.createdAt)].filter(Boolean).join(' · ') })),
+          h('span', { class: 'ledger-bal', text: `${e.balanceAfter} cr` })));
+      }
+    } catch (err) {
+      box.replaceChildren(h('p', { class: 'form-error' }, err.message));
+    }
+  }
+
   function bindEvents() {
     $('#tab-login').addEventListener('click', () => setAuthMode('login'));
     $('#tab-register').addEventListener('click', () => setAuthMode('register'));
     $('#auth-form').addEventListener('submit', handleAuthSubmit);
     $('#logout-btn').addEventListener('click', logout);
+    $('#admin-btn').addEventListener('click', () => setAdminView(!state.adminOpen));
+    $('#admin-back-btn').addEventListener('click', () => setAdminView(false));
+    $('#admin-refresh-btn').addEventListener('click', refreshAdmin);
+    $('#admin-tab-users').addEventListener('click', () => switchAdminTab('users'));
+    $('#admin-tab-jobs').addEventListener('click', () => switchAdminTab('jobs'));
+    $('#admin-tab-ledger').addEventListener('click', () => switchAdminTab('ledger'));
+    $$('#admin-job-filters button').forEach((b) => b.addEventListener('click', () => loadAdminJobs(b.dataset.status)));
     $('#keys-btn').addEventListener('click', () => openAccountModal('keys'));
     $('#credit-badge').addEventListener('click', () => openAccountModal('ledger'));
     $('#modal-close').addEventListener('click', () => { $('#account-modal').hidden = true; });

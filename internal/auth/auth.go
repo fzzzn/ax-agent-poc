@@ -27,6 +27,10 @@ var (
 	ErrUnauthorized        = errors.New("auth: unauthorized")
 	ErrInsufficientCredits = errors.New("auth: insufficient credits")
 	ErrKeyNotFound         = errors.New("auth: api key not found")
+	ErrUserNotFound        = errors.New("auth: user not found")
+	ErrLastAdmin           = errors.New("auth: cannot demote the last admin")
+	ErrInvalidRole         = errors.New("auth: role must be user or admin")
+	ErrInvalidAtespace     = errors.New("auth: invalid atespace name")
 )
 
 // Config controls signup grants, session lifetime, and default AX atespace.
@@ -34,6 +38,7 @@ type Config struct {
 	SignupCredits   int
 	SessionTTL      time.Duration
 	DefaultAtespace string
+	AdminEmails     []string
 }
 
 // User is an authenticated account.
@@ -71,8 +76,9 @@ type LedgerEntry struct {
 
 // Service manages accounts, sessions, API keys, and credits.
 type Service struct {
-	db  *db.DB
-	cfg Config
+	db          *db.DB
+	cfg         Config
+	adminEmails map[string]bool
 }
 
 // dummyBcryptHash prevents timing differences when logging in with an unknown email.
@@ -89,7 +95,13 @@ func New(database *db.DB, cfg Config) *Service {
 	if cfg.DefaultAtespace == "" {
 		cfg.DefaultAtespace = "default"
 	}
-	return &Service{db: database, cfg: cfg}
+	admins := make(map[string]bool, len(cfg.AdminEmails))
+	for _, raw := range cfg.AdminEmails {
+		if e := strings.TrimSpace(strings.ToLower(raw)); e != "" {
+			admins[e] = true
+		}
+	}
+	return &Service{db: database, cfg: cfg, adminEmails: admins}
 }
 
 func normalizeEmail(raw string) (string, error) {
@@ -140,10 +152,11 @@ func (s *Service) Register(ctx context.Context, email, password, name string) (U
 		return User{}, ErrEmailTaken
 	}
 
+	role := s.roleForNewUser(ctx, tx, normEmail)
 	if _, err := tx.ExecContext(
 		ctx,
-		s.db.Rebind(`INSERT INTO users (id, email, name, password_hash, atespace, credits, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'user', ?, ?)`),
-		userID, normEmail, name, string(hash), s.cfg.DefaultAtespace, s.cfg.SignupCredits, nowStr, nowStr,
+		s.db.Rebind(`INSERT INTO users (id, email, name, password_hash, atespace, credits, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		userID, normEmail, name, string(hash), s.cfg.DefaultAtespace, s.cfg.SignupCredits, role, nowStr, nowStr,
 	); err != nil {
 		_ = tx.Rollback()
 		if isUniqueErr(err) {
@@ -172,7 +185,7 @@ func (s *Service) Register(ctx context.Context, email, password, name string) (U
 		Name:        name,
 		Atespace:    s.cfg.DefaultAtespace,
 		Credits:     s.cfg.SignupCredits,
-		Role:        "user",
+		Role:        role,
 		HasPassword: true,
 		CreatedAt:   now,
 	}, nil
@@ -252,10 +265,11 @@ func (s *Service) UpsertGitHubUser(ctx context.Context, githubID, email, name st
 	if err != nil {
 		return User{}, err
 	}
+	role := s.roleForNewUser(ctx, tx, normEmail)
 	if _, err := tx.ExecContext(
 		ctx,
-		s.db.Rebind(`INSERT INTO users (id, email, name, password_hash, github_id, atespace, credits, role, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, 'user', ?, ?)`),
-		userID, normEmail, name, githubID, s.cfg.DefaultAtespace, s.cfg.SignupCredits, nowStr, nowStr,
+		s.db.Rebind(`INSERT INTO users (id, email, name, password_hash, github_id, atespace, credits, role, created_at, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?)`),
+		userID, normEmail, name, githubID, s.cfg.DefaultAtespace, s.cfg.SignupCredits, role, nowStr, nowStr,
 	); err != nil {
 		_ = tx.Rollback()
 		return User{}, fmt.Errorf("auth: insert github user: %w", err)
@@ -280,7 +294,7 @@ func (s *Service) UpsertGitHubUser(ctx context.Context, githubID, email, name st
 		Name:      name,
 		Atespace:  s.cfg.DefaultAtespace,
 		Credits:   s.cfg.SignupCredits,
-		Role:      "user",
+		Role:      role,
 		HasGitHub: true,
 		CreatedAt: now,
 	}, nil
@@ -590,6 +604,308 @@ func (s *Service) ListLedger(ctx context.Context, userID string, limit int) ([]L
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// AdminUser is a user record enriched with job count for the admin dashboard.
+type AdminUser struct {
+	User
+	JobCount int `json:"jobCount"`
+}
+
+// AdminLedgerEntry is a credit ledger entry enriched with user identity.
+type AdminLedgerEntry struct {
+	LedgerEntry
+	UserID    string `json:"userId"`
+	UserEmail string `json:"userEmail"`
+}
+
+// AdminStats summarizes system-wide user, credit, session, and API key counts.
+type AdminStats struct {
+	TotalUsers     int `json:"totalUsers"`
+	AdminUsers     int `json:"adminUsers"`
+	TotalCredits   int `json:"totalCredits"`
+	ActiveSessions int `json:"activeSessions"`
+	ActiveAPIKeys  int `json:"activeApiKeys"`
+}
+
+func (s *Service) roleForNewUser(ctx context.Context, tx *sql.Tx, normEmail string) string {
+	if len(s.adminEmails) > 0 {
+		if s.adminEmails[normEmail] {
+			return "admin"
+		}
+		return "user"
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM users`).Scan(&count); err == nil && count == 0 {
+		return "admin"
+	}
+	return "user"
+}
+
+// EnsureAdmins promotes configured ADMIN_EMAILS or, when unset, promotes the
+// earliest user if no admin exists yet.
+func (s *Service) EnsureAdmins(ctx context.Context) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if len(s.adminEmails) > 0 {
+		for email := range s.adminEmails {
+			if _, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE users SET role = 'admin', updated_at = ? WHERE email = ? AND role != 'admin'`), nowStr, email); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var admins int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
+		return err
+	}
+	if admins > 0 {
+		return nil
+	}
+	var firstID string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM users ORDER BY created_at ASC LIMIT 1`).Scan(&firstID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, s.db.Rebind(`UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?`), nowStr, firstID)
+	return err
+}
+
+// ListUsers returns all users with job counts for the admin dashboard.
+func (s *Service) ListUsers(ctx context.Context, limit int) ([]AdminUser, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.db.Rebind(`SELECT u.id, u.email, u.name, u.password_hash, u.github_id, u.atespace, u.credits, u.role, u.created_at, COUNT(j.id)
+			FROM users u LEFT JOIN jobs j ON j.user_id = u.id
+			GROUP BY u.id, u.email, u.name, u.password_hash, u.github_id, u.atespace, u.credits, u.role, u.created_at
+			ORDER BY u.created_at DESC LIMIT ?`),
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AdminUser
+	for rows.Next() {
+		var au AdminUser
+		var pwHash string
+		var githubID sql.NullString
+		var createdStr string
+		if err := rows.Scan(&au.ID, &au.Email, &au.Name, &pwHash, &githubID, &au.Atespace, &au.Credits, &au.Role, &createdStr, &au.JobCount); err != nil {
+			return nil, err
+		}
+		au.HasPassword = pwHash != ""
+		au.HasGitHub = githubID.Valid && githubID.String != ""
+		au.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		out = append(out, au)
+	}
+	return out, rows.Err()
+}
+
+// AdjustCredits atomically adds or subtracts credits for userID and logs it.
+func (s *Service) AdjustCredits(ctx context.Context, userID string, delta int, reason string) (User, error) {
+	if delta == 0 {
+		return User{}, errors.New("auth: delta must be non-zero")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "admin_adjustment"
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, err
+	}
+	if delta < 0 {
+		res, err := tx.ExecContext(
+			ctx,
+			s.db.Rebind(`UPDATE users SET credits = credits + ?, updated_at = ? WHERE id = ? AND credits >= ?`),
+			delta, nowStr, userID, -delta,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			return User{}, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			_ = tx.Rollback()
+			var exists int
+			_ = s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(1) FROM users WHERE id = ?`), userID).Scan(&exists)
+			if exists == 0 {
+				return User{}, ErrUserNotFound
+			}
+			return User{}, ErrInsufficientCredits
+		}
+	} else {
+		res, err := tx.ExecContext(
+			ctx,
+			s.db.Rebind(`UPDATE users SET credits = credits + ?, updated_at = ? WHERE id = ?`),
+			delta, nowStr, userID,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			return User{}, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			_ = tx.Rollback()
+			return User{}, ErrUserNotFound
+		}
+	}
+
+	u, _, err := s.scanUserRow(
+		tx.QueryRowContext(ctx, s.db.Rebind(`SELECT id, email, name, password_hash, github_id, atespace, credits, role, created_at FROM users WHERE id = ?`), userID),
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return User{}, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		s.db.Rebind(`INSERT INTO credit_ledger (id, user_id, job_id, delta, balance_after, reason, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?)`),
+		"led_"+randomHex(8), userID, delta, u.Credits, reason, nowStr,
+	); err != nil {
+		_ = tx.Rollback()
+		return User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, err
+	}
+	return u, nil
+}
+
+// UpdateUserAdmin updates a user's role and/or AX atespace, guarding against demoting the last admin.
+func (s *Service) UpdateUserAdmin(ctx context.Context, userID string, role *string, atespace *string) (User, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, err
+	}
+	u, _, err := s.scanUserRow(
+		tx.QueryRowContext(ctx, s.db.Rebind(`SELECT id, email, name, password_hash, github_id, atespace, credits, role, created_at FROM users WHERE id = ?`), userID),
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Rollback()
+		return User{}, ErrUserNotFound
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return User{}, err
+	}
+
+	newRole := u.Role
+	if role != nil {
+		r := strings.TrimSpace(strings.ToLower(*role))
+		if r != "user" && r != "admin" {
+			_ = tx.Rollback()
+			return User{}, ErrInvalidRole
+		}
+		if u.Role == "admin" && r != "admin" {
+			var admins int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil {
+				_ = tx.Rollback()
+				return User{}, err
+			}
+			if admins <= 1 {
+				_ = tx.Rollback()
+				return User{}, ErrLastAdmin
+			}
+		}
+		newRole = r
+	}
+
+	newAtespace := u.Atespace
+	if atespace != nil {
+		a := strings.TrimSpace(*atespace)
+		if !isValidAtespace(a) {
+			_ = tx.Rollback()
+			return User{}, ErrInvalidAtespace
+		}
+		newAtespace = a
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(
+		ctx,
+		s.db.Rebind(`UPDATE users SET role = ?, atespace = ?, updated_at = ? WHERE id = ?`),
+		newRole, newAtespace, nowStr, userID,
+	); err != nil {
+		_ = tx.Rollback()
+		return User{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, err
+	}
+	u.Role = newRole
+	u.Atespace = newAtespace
+	return u, nil
+}
+
+// ListAllLedger returns recent credit ledger entries across all users.
+func (s *Service) ListAllLedger(ctx context.Context, limit int) ([]AdminLedgerEntry, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.db.Rebind(`SELECT l.id, l.user_id, u.email, l.job_id, l.delta, l.balance_after, l.reason, l.created_at
+			FROM credit_ledger l JOIN users u ON u.id = l.user_id
+			ORDER BY l.created_at DESC LIMIT ?`),
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AdminLedgerEntry
+	for rows.Next() {
+		var e AdminLedgerEntry
+		var jobID sql.NullString
+		var createdStr string
+		if err := rows.Scan(&e.ID, &e.UserID, &e.UserEmail, &jobID, &e.Delta, &e.BalanceAfter, &e.Reason, &createdStr); err != nil {
+			return nil, err
+		}
+		if jobID.Valid {
+			e.JobID = jobID.String
+		}
+		e.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// GetAdminStats returns aggregate user, credit, session, and API key counts.
+func (s *Service) GetAdminStats(ctx context.Context) (AdminStats, error) {
+	var st AdminStats
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1), COALESCE(SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END), 0), COALESCE(SUM(credits), 0) FROM users`).Scan(&st.TotalUsers, &st.AdminUsers, &st.TotalCredits); err != nil {
+		return st, err
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(1) FROM sessions WHERE expires_at > ?`), nowStr).Scan(&st.ActiveSessions); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM api_keys WHERE revoked_at IS NULL`).Scan(&st.ActiveAPIKeys); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+func isValidAtespace(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) scanUserRow(row *sql.Row) (User, string, error) {

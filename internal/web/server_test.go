@@ -328,3 +328,102 @@ func TestDownloadEmptyArtifactsReturns404(t *testing.T) {
 	}
 	_ = io.Discard
 }
+
+func TestAdminEndpointsAndGuards(t *testing.T) {
+	srv, _, _ := setupTestServer(t, "index.html")
+	h := srv.Handler()
+
+	// First user becomes admin; second user is normal user.
+	adminCookie := registerUserCookie(t, h, "admin@example.com")
+	userCookie := registerUserCookie(t, h, "user@example.com")
+
+	// Normal user gets 403 on admin endpoints.
+	for _, path := range []string{"/api/admin/stats", "/api/admin/users"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(userCookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("non-admin GET %s = %d, want 403", path, rec.Code)
+		}
+	}
+
+	// Admin can read stats and users.
+	statsReq := httptest.NewRequest(http.MethodGet, "/api/admin/stats", nil)
+	statsReq.AddCookie(adminCookie)
+	statsRec := httptest.NewRecorder()
+	h.ServeHTTP(statsRec, statsReq)
+	if statsRec.Code != http.StatusOK || !strings.Contains(statsRec.Body.String(), `"totalUsers":2`) {
+		t.Fatalf("GET /api/admin/stats = %d %s", statsRec.Code, statsRec.Body.String())
+	}
+
+	usersReq := httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	usersReq.AddCookie(adminCookie)
+	usersRec := httptest.NewRecorder()
+	h.ServeHTTP(usersRec, usersReq)
+	if usersRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/admin/users = %d", usersRec.Code)
+	}
+	var users []auth.AdminUser
+	_ = json.Unmarshal(usersRec.Body.Bytes(), &users)
+	var adminID, bobID string
+	for _, u := range users {
+		if u.Email == "admin@example.com" {
+			adminID = u.ID
+		} else if u.Email == "user@example.com" {
+			bobID = u.ID
+		}
+	}
+	if adminID == "" || bobID == "" {
+		t.Fatalf("missing users in %+v", users)
+	}
+
+	// Sole admin cannot demote self.
+	demoteReq := httptest.NewRequest(http.MethodPatch, "/api/admin/users/"+adminID, strings.NewReader(`{"role":"user"}`))
+	demoteReq.Host = "example.test"
+	demoteReq.Header.Set("Origin", "http://example.test")
+	demoteReq.AddCookie(adminCookie)
+	demoteRec := httptest.NewRecorder()
+	h.ServeHTTP(demoteRec, demoteReq)
+	if demoteRec.Code != http.StatusBadRequest {
+		t.Fatalf("sole admin self-demote = %d, want 400", demoteRec.Code)
+	}
+
+	// Admin adjusts Bob's credits (+25) and promotes Bob.
+	adjReq := httptest.NewRequest(http.MethodPost, "/api/admin/users/"+bobID+"/credits", strings.NewReader(`{"delta":25,"reason":"bonus"}`))
+	adjReq.Host = "example.test"
+	adjReq.Header.Set("Origin", "http://example.test")
+	adjReq.AddCookie(adminCookie)
+	adjRec := httptest.NewRecorder()
+	h.ServeHTTP(adjRec, adjReq)
+	if adjRec.Code != http.StatusOK || !strings.Contains(adjRec.Body.String(), `"credits":35`) {
+		t.Fatalf("adjust credits = %d %s", adjRec.Code, adjRec.Body.String())
+	}
+
+	promReq := httptest.NewRequest(http.MethodPatch, "/api/admin/users/"+bobID, strings.NewReader(`{"role":"admin","atespace":"vip"}`))
+	promReq.Host = "example.test"
+	promReq.Header.Set("Origin", "http://example.test")
+	promReq.AddCookie(adminCookie)
+	promRec := httptest.NewRecorder()
+	h.ServeHTTP(promRec, promReq)
+	if promRec.Code != http.StatusOK || !strings.Contains(promRec.Body.String(), `"atespace":"vip"`) {
+		t.Fatalf("promote = %d %s", promRec.Code, promRec.Body.String())
+	}
+
+	// Admin can read global jobs & global ledger.
+	jobsReq := httptest.NewRequest(http.MethodGet, "/api/admin/jobs", nil)
+	jobsReq.AddCookie(adminCookie)
+	jobsRec := httptest.NewRecorder()
+	h.ServeHTTP(jobsRec, jobsReq)
+	if jobsRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/admin/jobs = %d", jobsRec.Code)
+	}
+
+	ledReq := httptest.NewRequest(http.MethodGet, "/api/admin/ledger", nil)
+	ledReq.AddCookie(adminCookie)
+	ledRec := httptest.NewRecorder()
+	h.ServeHTTP(ledRec, ledReq)
+	if ledRec.Code != http.StatusOK || !strings.Contains(ledRec.Body.String(), "bonus") {
+		t.Fatalf("GET /api/admin/ledger = %d %s", ledRec.Code, ledRec.Body.String())
+	}
+}

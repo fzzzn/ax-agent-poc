@@ -111,6 +111,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /jobs/{id}/preview", s.withUser(s.handlePreview))
 	mux.HandleFunc("GET /jobs/{id}/preview/{filepath...}", s.withUser(s.handlePreview))
 	mux.HandleFunc("GET /jobs/{id}/download", s.withUser(s.handleDownload))
+
+	mux.HandleFunc("GET /api/admin/stats", s.withAdmin(s.handleAdminStats))
+	mux.HandleFunc("GET /api/admin/users", s.withAdmin(s.handleAdminListUsers))
+	mux.HandleFunc("POST /api/admin/users/{id}/credits", s.withAdmin(s.handleAdminAdjustCredits))
+	mux.HandleFunc("PATCH /api/admin/users/{id}", s.withAdmin(s.handleAdminUpdateUser))
+	mux.HandleFunc("GET /api/admin/jobs", s.withAdmin(s.handleAdminListJobs))
+	mux.HandleFunc("GET /api/admin/ledger", s.withAdmin(s.handleAdminLedger))
 	return s.withMiddleware(mux)
 }
 
@@ -150,6 +157,16 @@ func (s *Server) withUser(next userHandler) http.HandlerFunc {
 		}
 		next(w, r, user)
 	}
+}
+
+func (s *Server) withAdmin(next userHandler) http.HandlerFunc {
+	return s.withUser(func(w http.ResponseWriter, r *http.Request, user auth.User) {
+		if user.Role != "admin" {
+			writeError(w, http.StatusForbidden, "admin access required")
+			return
+		}
+		next(w, r, user)
+	})
 }
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, exp time.Time) {
@@ -690,6 +707,115 @@ func (s *Server) ownedJob(ctx context.Context, user auth.User, id string) (jobs.
 		return jobs.Job{}, false
 	}
 	return job, true
+}
+
+func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request, _ auth.User) {
+	userStats, err := s.auth.GetAdminStats(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load user stats")
+		return
+	}
+	jobStats, err := s.jobs.Stats(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load job stats")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"users":          userStats,
+		"jobs":           jobStats,
+		"dbDialect":      s.db.Dialect,
+		"storageBackend": s.cfg.StorageBackend,
+		"maxConcurrent":  s.jobs.MaxConcurrent(),
+	})
+}
+
+func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request, _ auth.User) {
+	users, err := s.auth.ListUsers(r.Context(), 200)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list users")
+		return
+	}
+	if users == nil {
+		users = []auth.AdminUser{}
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) handleAdminAdjustCredits(w http.ResponseWriter, r *http.Request, _ auth.User) {
+	var req struct {
+		Delta  int    `json:"delta"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if req.Delta == 0 {
+		writeError(w, http.StatusBadRequest, "delta must be non-zero")
+		return
+	}
+	updated, err := s.auth.AdjustCredits(r.Context(), r.PathValue("id"), req.Delta, req.Reason)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrUserNotFound):
+			writeError(w, http.StatusNotFound, "user not found")
+		case errors.Is(err, auth.ErrInsufficientCredits):
+			writeError(w, http.StatusBadRequest, "insufficient credits for deduction")
+		default:
+			writeError(w, http.StatusInternalServerError, "could not adjust credits")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request, _ auth.User) {
+	var req struct {
+		Role     *string `json:"role"`
+		Atespace *string `json:"atespace"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	updated, err := s.auth.UpdateUserAdmin(r.Context(), r.PathValue("id"), req.Role, req.Atespace)
+	if err != nil {
+		switch {
+		case errors.Is(err, auth.ErrUserNotFound):
+			writeError(w, http.StatusNotFound, "user not found")
+		case errors.Is(err, auth.ErrLastAdmin), errors.Is(err, auth.ErrInvalidRole), errors.Is(err, auth.ErrInvalidAtespace):
+			writeError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "could not update user")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleAdminListJobs(w http.ResponseWriter, r *http.Request, _ auth.User) {
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	list, err := s.jobs.ListAll(r.Context(), status, 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not list jobs")
+		return
+	}
+	if list == nil {
+		list = []jobs.AdminJob{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleAdminLedger(w http.ResponseWriter, r *http.Request, _ auth.User) {
+	entries, err := s.auth.ListAllLedger(r.Context(), 100)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not load ledger")
+		return
+	}
+	if entries == nil {
+		entries = []auth.AdminLedgerEntry{}
+	}
+	writeJSON(w, http.StatusOK, entries)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

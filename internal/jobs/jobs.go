@@ -338,6 +338,88 @@ func (m *Manager) List(ctx context.Context, userID string) []Job {
 	return out
 }
 
+// AdminJob enriches Job with the owning user's email for the admin dashboard.
+type AdminJob struct {
+	Job
+	UserEmail string `json:"userEmail"`
+}
+
+// JobStats aggregates job counts across all users by lifecycle status.
+type JobStats struct {
+	Total     int `json:"total"`
+	Queued    int `json:"queued"`
+	Running   int `json:"running"`
+	Completed int `json:"completed"`
+	Failed    int `json:"failed"`
+}
+
+// ListAll returns recent jobs across all users, optionally filtered by status.
+func (m *Manager) ListAll(ctx context.Context, statusFilter string, limit int) ([]AdminJob, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	base := `SELECT j.id, j.user_id, j.template_id, j.parent_job_id, j.status, j.prompt, j.repo_url, j.ax_task_name, j.exit_code, j.error, j.summary, j.logs_json, j.files_json, j.credits_charged, j.duration_sec, j.created_at, j.started_at, j.finished_at, u.email
+		FROM jobs j JOIN users u ON u.id = j.user_id`
+	var rows *sql.Rows
+	var err error
+	if statusFilter != "" {
+		rows, err = m.db.QueryContext(ctx, m.db.Rebind(base+` WHERE j.status = ? ORDER BY j.created_at DESC LIMIT ?`), statusFilter, limit)
+	} else {
+		rows, err = m.db.QueryContext(ctx, m.db.Rebind(base+` ORDER BY j.created_at DESC LIMIT ?`), limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AdminJob
+	for rows.Next() {
+		var aj AdminJob
+		var parentID, startedStr, finishedStr sql.NullString
+		var statusStr, logsJSON, filesJSON, createdStr string
+		if err := rows.Scan(
+			&aj.ID, &aj.UserID, &aj.TemplateID, &parentID, &statusStr,
+			&aj.Prompt, &aj.RepoURL, &aj.AXTaskName, &aj.ExitCode, &aj.Error, &aj.Summary,
+			&logsJSON, &filesJSON, &aj.CreditsCharged, &aj.DurationSec,
+			&createdStr, &startedStr, &finishedStr, &aj.UserEmail,
+		); err != nil {
+			return nil, err
+		}
+		aj.Status = Status(statusStr)
+		if parentID.Valid {
+			aj.ParentJobID = parentID.String
+		}
+		_ = json.Unmarshal([]byte(logsJSON), &aj.Logs)
+		_ = json.Unmarshal([]byte(filesJSON), &aj.Files)
+		aj.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+		if startedStr.Valid && startedStr.String != "" {
+			if t, err := time.Parse(time.RFC3339Nano, startedStr.String); err == nil {
+				aj.StartedAt = &t
+			}
+		}
+		if finishedStr.Valid && finishedStr.String != "" {
+			if t, err := time.Parse(time.RFC3339Nano, finishedStr.String); err == nil {
+				aj.FinishedAt = &t
+			}
+		}
+		out = append(out, aj)
+	}
+	return out, rows.Err()
+}
+
+// Stats returns system-wide job counts by status.
+func (m *Manager) Stats(ctx context.Context) (JobStats, error) {
+	var st JobStats
+	err := m.db.QueryRowContext(ctx, `SELECT
+		COUNT(1),
+		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+		FROM jobs`).Scan(&st.Total, &st.Queued, &st.Running, &st.Completed, &st.Failed)
+	return st, err
+}
+
 // Close stops accepting work and waits for running jobs.
 func (m *Manager) Close() {
 	m.cancel()

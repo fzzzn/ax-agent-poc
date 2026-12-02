@@ -30,6 +30,7 @@
         <strong id="credit-count">—</strong>
         <span id="credit-label">credits</span>
       </button>
+      <button type="button" class="btn ghost small" id="admin-btn" hidden>Admin</button>
       <button type="button" class="btn ghost small" id="keys-btn">API Keys</button>
       <button type="button" class="btn ghost small" id="logout-btn">Sign out</button>
     </div>
@@ -131,6 +132,48 @@
       </section>
     </div>
   </main>
+
+  <section id="admin-view" class="admin-shell" hidden aria-labelledby="admin-title">
+    <div class="panel admin-panel">
+      <div class="admin-head">
+        <div>
+          <span class="eyebrow">Operations</span>
+          <h2 id="admin-title">Admin Dashboard</h2>
+        </div>
+        <div class="admin-head-actions">
+          <button type="button" class="btn ghost small" id="admin-refresh-btn">Refresh</button>
+          <button type="button" class="btn primary small" id="admin-back-btn">Back to Console</button>
+        </div>
+      </div>
+
+      <div id="admin-stats" class="stats-grid"></div>
+
+      <div class="auth-tabs admin-tabs" role="tablist" aria-label="Admin sections">
+        <button type="button" class="auth-tab" id="admin-tab-users" role="tab" aria-selected="true">Users</button>
+        <button type="button" class="auth-tab" id="admin-tab-jobs" role="tab" aria-selected="false">All Jobs</button>
+        <button type="button" class="auth-tab" id="admin-tab-ledger" role="tab" aria-selected="false">Credit Ledger</button>
+      </div>
+
+      <div id="admin-users-pane" class="admin-pane">
+        <div id="admin-users-list" class="admin-list"></div>
+      </div>
+
+      <div id="admin-jobs-pane" class="admin-pane" hidden>
+        <div class="filter-bar" id="admin-job-filters">
+          <button type="button" class="btn ghost small" data-status="" aria-pressed="true">All</button>
+          <button type="button" class="btn ghost small" data-status="running">Running</button>
+          <button type="button" class="btn ghost small" data-status="queued">Queued</button>
+          <button type="button" class="btn ghost small" data-status="completed">Completed</button>
+          <button type="button" class="btn ghost small" data-status="failed">Failed</button>
+        </div>
+        <div id="admin-jobs-list" class="admin-table-wrap"></div>
+      </div>
+
+      <div id="admin-ledger-pane" class="admin-pane" hidden>
+        <div id="admin-ledger-list" class="ledger-list"></div>
+      </div>
+    </div>
+  </section>
 
   <div id="account-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="panel modal-card">
