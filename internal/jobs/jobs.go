@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -50,19 +51,23 @@ type Template struct {
 
 // Job is a persisted job record.
 type Job struct {
-	ID         string     `json:"id"`
-	Tenant     string     `json:"tenant"`
-	TemplateID string     `json:"templateId"`
-	Status     Status     `json:"status"`
-	Prompt     string     `json:"prompt"`
-	RepoURL    string     `json:"repoUrl,omitempty"`
-	ExitCode   int        `json:"exitCode"`
-	Error      string     `json:"error,omitempty"`
-	Logs       []string   `json:"logs"`
-	Artifacts  []string   `json:"artifacts"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	StartedAt  *time.Time `json:"startedAt,omitempty"`
-	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+	ID             string     `json:"id"`
+	Tenant         string     `json:"tenant"`
+	TemplateID     string     `json:"templateId"`
+	Status         Status     `json:"status"`
+	Prompt         string     `json:"prompt"`
+	RepoURL        string     `json:"repoUrl,omitempty"`
+	AXTaskName     string     `json:"axTaskName,omitempty"`
+	ExitCode       int        `json:"exitCode"`
+	Error          string     `json:"error,omitempty"`
+	Summary        string     `json:"summary,omitempty"`
+	Logs           []string   `json:"logs"`
+	Files          []string   `json:"files"`
+	CreditsCharged int        `json:"creditsCharged"`
+	DurationSec    float64    `json:"durationSec,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	StartedAt      *time.Time `json:"startedAt,omitempty"`
+	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
 }
 
 var templates = []Template{
@@ -226,14 +231,17 @@ func (m *Manager) Submit(apiKey, tenant, atespace, templateID, prompt, repoURL s
 	if err := m.cfg.Credits.DeductCredit(apiKey, tpl.CreditCost); err != nil {
 		return nil, err
 	}
+	jobID := "af-" + newJobID()
 	job := &Job{
-		ID:         newJobID(),
-		Tenant:     tenant,
-		TemplateID: tpl.ID,
-		Status:     StatusQueued,
-		Prompt:     prompt,
-		RepoURL:    repoURL,
-		CreatedAt:  time.Now().UTC(),
+		ID:             jobID,
+		Tenant:         tenant,
+		TemplateID:     tpl.ID,
+		Status:         StatusQueued,
+		Prompt:         prompt,
+		RepoURL:        repoURL,
+		AXTaskName:     jobID,
+		CreditsCharged: tpl.CreditCost,
+		CreatedAt:      time.Now().UTC(),
 	}
 
 	m.mu.Lock()
@@ -413,6 +421,13 @@ func (m *Manager) refund(item queuedJob) {
 	}
 	if err := m.cfg.Credits.RefundCredit(item.apiKey, tpl.CreditCost); err != nil {
 		fmt.Fprintf(os.Stderr, "jobs: refund %s: %v\n", item.id, err)
+	} else {
+		m.mu.Lock()
+		if j := m.jobs[item.id]; j != nil {
+			j.CreditsCharged = 0
+			m.saveLocked()
+		}
+		m.mu.Unlock()
 	}
 }
 
@@ -441,8 +456,17 @@ func (m *Manager) finish(id string, status Status, exitCode int, errMsg string, 
 	j.Status = status
 	j.ExitCode = exitCode
 	j.Error = errMsg
-	j.Artifacts = files
+	j.Files = files
 	j.FinishedAt = &now
+	if j.StartedAt != nil {
+		j.DurationSec = math.Round(now.Sub(*j.StartedAt).Seconds()*10) / 10
+	}
+	for i := len(j.Logs) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(j.Logs[i]); s != "" {
+			j.Summary = s
+			break
+		}
+	}
 	m.saveLocked()
 }
 

@@ -189,8 +189,8 @@ func TestQueueConcurrencyLifecycle(t *testing.T) {
 		if len(job.Logs) == 0 {
 			t.Fatal("missing logs")
 		}
-		if len(job.Artifacts) != 1 || job.Artifacts[0] != "index.html" {
-			t.Fatalf("artifacts = %v, want [index.html]", job.Artifacts)
+		if len(job.Files) != 1 || job.Files[0] != "index.html" {
+			t.Fatalf("files = %v, want [index.html]", job.Files)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "artifacts", id, "index.html")); err != nil {
 			t.Fatalf("artifact not exported: %v", err)

@@ -39,7 +39,7 @@ type Runner interface {
 }
 
 // ompScript runs the agent, tees its log, and records the exit code for polling.
-const ompScript = `/workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
+const ompScript = `mkdir -p /workspace/.ax; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
 
 // CLIRunner talks to the sandbox fleet through the ax binary.
 type CLIRunner struct {
@@ -64,17 +64,31 @@ type taskManifest struct {
 }
 
 type taskMetadata struct {
-	Name      string `json:"name"`
-	Namespace string `json:"namespace"`
+	Name     string `json:"name"`
+	AteSpace string `json:"atespace"`
+}
+
+type taskProfile struct {
+	Image     string        `json:"image"`
+	Resources taskResources `json:"resources"`
+}
+
+type taskResources struct {
+	Limits map[string]string `json:"limits"`
+}
+
+type taskEnvVar struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 type taskSpecManifest struct {
-	Image     string            `json:"image"`
-	Command   []string          `json:"command"`
-	Env       map[string]string `json:"env"`
-	Debug     bool              `json:"debug"`
-	Workspace namedRef          `json:"workspace"`
-	Gateway   namedRef          `json:"gateway"`
+	Profile   taskProfile  `json:"profile"`
+	Commands  []string     `json:"commands"`
+	Env       []taskEnvVar `json:"env"`
+	Debug     bool         `json:"debug"`
+	Workspace namedRef     `json:"workspace"`
+	Gateway   namedRef     `json:"gateway"`
 }
 
 type namedRef struct {
@@ -86,17 +100,25 @@ func manifest(spec TaskSpec, image string) ([]byte, error) {
 		APIVersion: "ax.io/v1alpha1",
 		Kind:       "Task",
 		Metadata: taskMetadata{
-			Name:      spec.Name,
-			Namespace: spec.AteSpace,
+			Name:     spec.Name,
+			AteSpace: spec.AteSpace,
 		},
 		Spec: taskSpecManifest{
-			Image: image,
-			Command: []string{
+			Profile: taskProfile{
+				Image: image,
+				Resources: taskResources{
+					Limits: map[string]string{
+						"cpu":    "1",
+						"memory": "2Gi",
+					},
+				},
+			},
+			Commands: []string{
 				"bash", "-lc", ompScript, "--", spec.Model, spec.Prompt,
 			},
-			Env: map[string]string{
-				"OPENAI_API_KEY":      "placeholder",
-				"PI_CODING_AGENT_DIR": "/workspace/.omp/agent",
+			Env: []taskEnvVar{
+				{Name: "OPENAI_API_KEY", Value: "placeholder"},
+				{Name: "PI_CODING_AGENT_DIR", Value: "/workspace/.omp/agent"},
 			},
 			Debug:     true,
 			Workspace: namedRef{Name: spec.Workspace},
