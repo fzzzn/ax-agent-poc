@@ -238,9 +238,15 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, tenant au
 		writeError(w, http.StatusNotFound, "file not found")
 		return
 	}
+	f, err := os.Open(file)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	defer f.Close()
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeFile(w, r, file)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, tenant auth.Tenant) {

@@ -199,9 +199,9 @@ func (c *CLIRunner) ExportArtifacts(ctx context.Context, atespace, name, destDir
 		return nil, fmt.Errorf("axclient: create artifacts dir: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, c.bin(), "-a", atespace, "ssh", name, "--",
-		"tar", "-C", "/workspace",
+		"tar", "-C", "/workspace", "--ignore-failed-read",
 		"--exclude=.ax", "--exclude=.cache", "--exclude=.config",
-		"--exclude=.local", "--exclude=.npm", "--exclude=.omp",
+		"--exclude=.local", "--exclude=.npm", "--exclude=.omp", "--exclude=.o2",
 		"-cf", "-", ".")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
