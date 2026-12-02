@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>AgentForge — Agent Task Console</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 18 9 6l5 12"/><path d="M6 14h6"/><path d="M15 12h5"/><path d="M17.5 9.5v5"/>
+        </svg>
+      </span>
+      <span class="brand-text">
+        <strong>AgentForge</strong>
+        <small>agent task console</small>
+      </span>
+    </div>
+
+    <div class="tenant-switcher" role="group" aria-label="Tenant API key">
+      <button type="button" class="tenant-btn" data-key="af_demo_key_001">
+        Demo <code>af_demo_key_001</code>
+      </button>
+      <button type="button" class="tenant-btn" data-key="af_pro_key_002">
+        Acme <code>af_pro_key_002</code>
+      </button>
+      <form class="custom-key" id="key-form" autocomplete="off">
+        <label class="sr-only" for="custom-key">Custom API key</label>
+        <input id="custom-key" name="apiKey" type="text" placeholder="Custom API key" spellcheck="false" autocapitalize="off">
+        <button type="submit" class="btn ghost small">Use</button>
+      </form>
+    </div>
+
+    <div class="credit-badge" id="credit-badge" title="Live credit balance">
+      <span class="credit-pulse" aria-hidden="true"></span>
+      <strong id="credit-count">—</strong>
+      <span id="credit-label">credits</span>
+    </div>
+  </header>
+
+  <main id="main" class="layout">
+    <section class="panel composer" aria-labelledby="composer-title">
+      <div class="panel-head">
+        <h2 id="composer-title">New job</h2>
+        <span class="eyebrow">Compose</span>
+      </div>
+      <p class="panel-sub">Choose a template, fill the brief, and forge an agent run.</p>
+
+      <div id="template-list" class="template-list" role="radiogroup" aria-label="Template"></div>
+
+      <form id="job-form" novalidate>
+        <div id="dynamic-fields" class="fields"></div>
+        <p id="form-error" class="form-error" role="alert" hidden></p>
+        <button type="submit" id="submit-btn" class="btn primary submit-btn">
+          <span>Submit Job</span>
+          <span class="cost" id="submit-cost">—</span>
+        </button>
+      </form>
+    </section>
+
+    <div class="workspace">
+      <section class="panel jobs" aria-labelledby="jobs-title">
+        <div class="panel-head">
+          <h2 id="jobs-title">Jobs</h2>
+          <div class="jobs-actions">
+            <span class="count-pill" id="jobs-count" aria-live="polite">0</span>
+            <button type="button" class="icon-btn" id="refresh-btn" title="Refresh jobs" aria-label="Refresh jobs">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <p class="panel-sub" id="jobs-tenant">—</p>
+        <ul id="job-list" class="job-list" aria-label="Jobs, newest first"></ul>
+        <div id="jobs-empty" class="empty" hidden>
+          <span class="empty-glow" aria-hidden="true"></span>
+          <p class="empty-title">No jobs yet</p>
+          <p>Submit your first job from the composer.</p>
+        </div>
+      </section>
+
+      <section class="panel detail" id="detail" aria-labelledby="detail-title" aria-live="polite">
+        <div class="empty detail-empty" id="detail-empty">
+          <span class="empty-glow" aria-hidden="true"></span>
+          <p class="empty-title">Select a job</p>
+          <p>Status, live logs, and exported artifacts appear here.</p>
+        </div>
+        <div id="detail-body" hidden></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <template id="tpl-job-card">
+    <li>
+      <button type="button" class="job-card">
+        <span class="job-card-top">
+          <span class="job-id"></span>
+          <span class="pill"></span>
+        </span>
+        <span class="job-prompt"></span>
+        <span class="job-meta">
+          <span class="job-template"></span>
+          <span class="job-duration"></span>
+        </span>
+      </button>
+    </li>
+  </template>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

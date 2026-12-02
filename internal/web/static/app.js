@@ -1,0 +1,722 @@
+/* AgentForge console — vanilla JS, no build step. */
+(() => {
+  'use strict';
+
+  const DEMO_KEYS = ['af_demo_key_001', 'af_pro_key_002'];
+  const STORAGE_KEY = 'agentforge.apiKey';
+  const ACTIVE = new Set(['queued', 'running']);
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  const state = {
+    apiKey: '',
+    me: null,
+    templates: [],
+    selectedTemplateId: null,
+    jobs: [],
+    jobsLoaded: false,
+    selectedJobId: null,
+    selectedJob: null,
+    eventSource: null,
+    jobsSeq: 0,
+    detailSeq: 0,
+    submitting: false,
+  };
+  let detailRefs = null;
+
+  function h(tag, attrs = {}, ...kids) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value == null || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key === 'on') for (const [ev, fn] of Object.entries(value)) node.addEventListener(ev, fn);
+      else node.setAttribute(key, value === true ? '' : value);
+    }
+    for (const kid of kids.flat(Infinity)) {
+      if (kid == null || kid === false) continue;
+      node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+    }
+    return node;
+  }
+
+  const isActive = (status) => ACTIVE.has(status);
+
+  function fmtDuration(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    const s = Math.round(n);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s`;
+    return `${Math.floor(m / 60)}h ${m % 60}m`;
+  }
+
+  function durationOf(job) {
+    if (job.durationSec != null && job.durationSec !== '') return fmtDuration(job.durationSec);
+    const start = Date.parse(job.startedAt || job.createdAt);
+    if (Number.isNaN(start)) return '—';
+    const end = job.finishedAt ? Date.parse(job.finishedAt) : isActive(job.status) ? Date.now() : NaN;
+    return Number.isFinite(end) ? fmtDuration((end - start) / 1000) : '—';
+  }
+
+  function fmtDate(value) {
+    if (!value) return '—';
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function paintPill(node, status) {
+    const s = status || 'queued';
+    node.dataset.status = s;
+    node.textContent = s;
+  }
+
+  function snippet(value, max = 180) {
+    return String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
+  }
+
+  function hasIndex(files) {
+    return Array.isArray(files) && files.some((f) => {
+      const p = String(f).replace(/^\.\//, '');
+      return p === 'index.html' || p.endsWith('/index.html');
+    });
+  }
+
+  const previewUrl = (id) => `/jobs/${encodeURIComponent(id)}/preview/index.html?api_key=${encodeURIComponent(state.apiKey)}`;
+  const downloadUrl = (id) => `/jobs/${encodeURIComponent(id)}/download?api_key=${encodeURIComponent(state.apiKey)}`;
+
+  async function api(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (state.apiKey) headers.set('X-API-Key', state.apiKey);
+    if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    const res = await fetch(path, { ...options, headers, cache: 'no-store' });
+    let data = null;
+    const type = res.headers.get('content-type') || '';
+    try { data = type.includes('json') ? await res.json() : await res.text(); } catch (_) { /* empty body */ }
+    if (!res.ok) {
+      const detail = data && typeof data === 'object' ? data.error || data.message : typeof data === 'string' ? data.trim() : '';
+      const err = new Error(detail || `Request failed (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  let lastToast = { msg: '', at: 0 };
+  let toastTimer = 0;
+  function showToast(message, kind = '') {
+    const now = Date.now();
+    if (message === lastToast.msg && now - lastToast.at < 1500) return;
+    lastToast = { msg: message, at: now };
+    const node = $('#toast');
+    node.textContent = message;
+    node.className = `toast show ${kind}`.trim();
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { node.className = 'toast'; }, 4200);
+  }
+
+  function setCredits(credits) {
+    const n = Number(credits);
+    const known = credits != null && Number.isFinite(n);
+    $('#credit-count').textContent = known ? String(n) : '—';
+    $('#credit-label').textContent = known && n === 1 ? 'credit' : 'credits';
+    $('#credit-badge').classList.toggle('is-low', known && n <= 0);
+    $('#credit-badge').setAttribute('aria-label', known ? `${n} credits remaining` : 'Credit balance unavailable');
+  }
+
+  function updateKeyUI() {
+    $$('.tenant-btn').forEach((btn) => btn.setAttribute('aria-pressed', btn.dataset.key === state.apiKey ? 'true' : 'false'));
+    const input = $('#custom-key');
+    input.value = DEMO_KEYS.includes(state.apiKey) ? '' : state.apiKey;
+  }
+
+  function readStoredKey() {
+    try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (_) { return ''; }
+  }
+
+  function storeKey(key) {
+    try { localStorage.setItem(STORAGE_KEY, key); } catch (_) { /* private mode */ }
+  }
+
+  function currentTemplate() {
+    return state.templates.find((t) => t.id === state.selectedTemplateId) || null;
+  }
+
+  function clearDetail() {
+    detailRefs = null;
+    const body = $('#detail-body');
+    body.hidden = true;
+    body.replaceChildren();
+    showDetailMessage('Select a job', 'Status, live logs, and exported artifacts appear here.');
+  }
+
+  function showDetailMessage(title, text) {
+    $('#detail-body').hidden = true;
+    const empty = $('#detail-empty');
+    empty.hidden = false;
+    empty.querySelector('.empty-title').textContent = title;
+    empty.querySelector('p:last-child').textContent = text;
+  }
+
+  async function loadMe() {
+    try {
+      const me = await api('/api/me');
+      if (!me) return;
+      state.me = me;
+      setCredits(me.credits);
+      $('#jobs-tenant').textContent = [me.tenant && `tenant ${me.tenant}`, me.atespace && `atespace ${me.atespace}`].filter(Boolean).join(' · ') || 'API key active';
+    } catch (err) {
+      if (err.status !== 401 && err.status !== 403) showToast(`Could not load account: ${err.message}`, 'error');
+    }
+  }
+
+  async function loadTemplates() {
+    try {
+      const list = await api('/api/templates');
+      state.templates = Array.isArray(list) ? list.filter((t) => t && t.id) : [];
+      if (!state.templates.some((t) => t.id === state.selectedTemplateId)) {
+        state.selectedTemplateId = state.templates.length ? state.templates[0].id : null;
+      }
+      renderTemplates();
+      renderFields();
+      updateSubmitCost();
+    } catch (err) {
+      $('#template-list').replaceChildren(h('p', { class: 'form-error' }, err.message));
+      showToast(`Templates unavailable: ${err.message}`, 'error');
+    }
+  }
+
+  function renderTemplates() {
+    const list = $('#template-list');
+    list.replaceChildren();
+    if (!state.templates.length) {
+      list.append(h('p', { class: 'preview-hint' }, 'No templates available.'));
+      return;
+    }
+    for (const t of state.templates) {
+      const selected = t.id === state.selectedTemplateId;
+      const cost = Number(t.creditCost) || 0;
+      list.append(h('button', {
+        type: 'button', class: 'template-card', role: 'radio', 'aria-checked': selected ? 'true' : 'false',
+        onclick: () => selectTemplate(t.id),
+      },
+        h('span', { class: 't-name' }, t.name || t.id, h('span', { class: 't-cost' }, `${cost} ${cost === 1 ? 'credit' : 'credits'}`)),
+        h('span', { class: 't-desc' }, t.description || '')
+      ));
+    }
+  }
+
+  function selectTemplate(id) {
+    if (state.selectedTemplateId === id) return;
+    state.selectedTemplateId = id;
+    $('#form-error').hidden = true;
+    renderTemplates();
+    renderFields();
+    updateSubmitCost();
+  }
+
+  function renderFields() {
+    const box = $('#dynamic-fields');
+    box.replaceChildren();
+    const t = currentTemplate();
+    if (!t) return;
+    const fields = Array.isArray(t.fields) ? t.fields : [];
+    if (!fields.length) {
+      box.append(h('p', { class: 'preview-hint' }, 'This template takes no inputs.'));
+      return;
+    }
+    fields.forEach((f, i) => {
+      const name = f.name || `field${i}`;
+      const id = `field-${i}-${name.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      const big = /prompt|description|brief|instructions/i.test(name);
+      const input = h(big ? 'textarea' : 'input', {
+        id, 'data-field': name,
+        placeholder: f.placeholder || '',
+        required: !!f.required,
+        autocomplete: 'off',
+        spellcheck: big ? 'true' : 'false',
+        ...(big ? {} : { type: name === 'repoUrl' ? 'url' : 'text' }),
+      });
+      box.append(h('div', { class: 'field' },
+        h('label', { for: id }, f.label || name, f.required ? h('span', { class: 'req' }, 'required') : null),
+        input
+      ));
+    });
+  }
+
+  function updateSubmitCost() {
+    const t = currentTemplate();
+    const cost = t ? Number(t.creditCost) || 0 : null;
+    $('#submit-cost').textContent = cost == null ? '—' : `${cost} ${cost === 1 ? 'credit' : 'credits'}`;
+    $('#submit-btn').disabled = state.submitting || !t;
+  }
+
+  function formError(message) {
+    const box = $('#form-error');
+    box.textContent = message;
+    box.hidden = false;
+  }
+
+  async function submitJob(event) {
+    event.preventDefault();
+    if (state.submitting) return;
+    const t = currentTemplate();
+    $('#form-error').hidden = true;
+    if (!t) return formError('Choose a template first.');
+    const values = {};
+    $$('#dynamic-fields [data-field]').forEach((el) => { values[el.dataset.field] = el.value.trim(); });
+    const missing = (t.fields || []).filter((f) => f.required && !values[f.name]).map((f) => f.label || f.name);
+    if (missing.length) return formError(`Required: ${missing.join(', ')}`);
+    let prompt = values.prompt || '';
+    if (!prompt) {
+      prompt = (t.fields || [])
+        .filter((f) => f.name !== 'repoUrl' && values[f.name])
+        .map((f) => `${f.label || f.name}: ${values[f.name]}`).join('\n');
+    }
+    if (!prompt) return formError('Enter a prompt for the agent.');
+    state.submitting = true;
+    updateSubmitCost();
+    const label = $('#submit-btn span');
+    const oldLabel = label.textContent;
+    label.textContent = 'Submitting…';
+    try {
+      const job = await api('/api/jobs', { method: 'POST', body: JSON.stringify({ templateId: t.id, prompt, repoUrl: values.repoUrl || '' }) });
+      if (job && job.id) {
+        mergeJob(job);
+        renderJobs();
+        selectJob(job.id);
+        showToast(`Job ${job.id} queued.`, 'success');
+      }
+      loadMe();
+      loadJobs({ silent: true });
+    } catch (err) {
+      formError(err.message);
+      showToast(`Submit failed: ${err.message}`, 'error');
+    } finally {
+      state.submitting = false;
+      label.textContent = oldLabel;
+      updateSubmitCost();
+    }
+  }
+
+  function mergeJob(job) {
+    if (!job || job.id == null) return;
+    const i = state.jobs.findIndex((j) => j.id === job.id);
+    const merged = i === -1 ? job : { ...state.jobs[i], ...job };
+    if (i === -1) state.jobs.push(merged);
+    else state.jobs[i] = merged;
+    if (state.selectedJobId === job.id) state.selectedJob = merged;
+  }
+
+  async function loadJobs({ silent = false } = {}) {
+    const seq = ++state.jobsSeq;
+    const list = $('#job-list');
+    if (!silent) list.setAttribute('aria-busy', 'true');
+    try {
+      const data = await api('/api/jobs');
+      if (seq !== state.jobsSeq) return;
+      const seen = new Set();
+      state.jobs = (Array.isArray(data) ? data : []).filter((j) => {
+        if (!j || j.id == null || seen.has(j.id)) return false;
+        seen.add(j.id);
+        return true;
+      });
+      state.jobsLoaded = true;
+      renderJobs();
+    } catch (err) {
+      if (!silent) {
+        $('#jobs-tenant').textContent = 'Could not reach the API with this key.';
+        showToast(`Could not load jobs: ${err.message}`, 'error');
+      }
+    } finally {
+      if (seq === state.jobsSeq) list.removeAttribute('aria-busy');
+    }
+  }
+
+  function renderJobs() {
+    const jobs = [...state.jobs].sort((a, b) => {
+      const ta = Date.parse(a.createdAt) || 0;
+      const tb = Date.parse(b.createdAt) || 0;
+      return tb - ta;
+    });
+    const frag = document.createDocumentFragment();
+    for (const job of jobs) frag.append(jobCard(job));
+    $('#job-list').replaceChildren(frag);
+    $('#jobs-count').textContent = String(jobs.length);
+    $('#jobs-empty').hidden = !(state.jobsLoaded && jobs.length === 0);
+  }
+
+  function jobCard(job) {
+    const pill = h('span', { class: 'pill' });
+    paintPill(pill, job.status);
+    return h('li', {},
+      h('button', {
+        type: 'button', class: 'job-card', 'data-job-id': job.id,
+        'aria-current': job.id === state.selectedJobId ? 'true' : null,
+        title: job.prompt || '',
+        onclick: () => selectJob(job.id),
+      },
+        h('span', { class: 'job-card-top' },
+          h('span', { class: 'job-id', text: job.id }),
+          pill),
+        h('span', { class: 'job-prompt', text: snippet(job.prompt) || '(no prompt)' }),
+        h('span', { class: 'job-meta' },
+          h('span', { class: 'job-template', text: job.templateId || '—' }),
+          h('span', { class: 'job-duration', text: durationOf(job) }))
+      ));
+  }
+
+  function updateSelection() {
+    $$('#job-list .job-card').forEach((btn) => {
+      if (btn.dataset.jobId === state.selectedJobId) btn.setAttribute('aria-current', 'true');
+      else btn.removeAttribute('aria-current');
+    });
+  }
+
+  function updateJobCard(job) {
+    $$('#job-list .job-card').forEach((btn) => {
+      if (btn.dataset.jobId !== job.id) return;
+      paintPill($('.pill', btn), job.status);
+      $('.job-duration', btn).textContent = durationOf(job);
+    });
+  }
+
+  function selectJob(id) {
+    if (!id) return;
+    const same = state.selectedJobId === id && detailRefs && detailRefs.id === id;
+    state.selectedJobId = id;
+    state.selectedJob = state.jobs.find((j) => j.id === id) || null;
+    updateSelection();
+    closeStream();
+    if (!same) {
+      if (state.selectedJob) renderDetail(state.selectedJob, Array.isArray(state.selectedJob.logs) ? state.selectedJob.logs : []);
+      else showDetailMessage('Loading job', 'Fetching status and logs…');
+    }
+    loadJobDetail(id);
+  }
+
+  async function loadJobDetail(id, { silent = false } = {}) {
+    const seq = ++state.detailSeq;
+    try {
+      const job = await api(`/api/jobs/${encodeURIComponent(id)}`);
+      if (seq !== state.detailSeq || state.selectedJobId !== id) return;
+      const logs = Array.isArray(job.logs) ? job.logs : [];
+      mergeJob(job);
+      const merged = state.jobs.find((j) => j.id === id) || job;
+      state.selectedJob = merged;
+      renderDetail(merged, logs);
+      if (isActive(merged.status)) {
+        if (!state.eventSource) openStream(id);
+      } else {
+        closeStream();
+      }
+    } catch (err) {
+      if (seq !== state.detailSeq || state.selectedJobId !== id) return;
+      if (!silent) {
+        showDetailMessage('Could not load job', err.message);
+        showToast(`Could not load job: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function renderDetail(job, logs) {
+    if (detailRefs && detailRefs.id === job.id) {
+      updateDetail(job, logs);
+      return;
+    }
+    const refs = buildDetailShell(job);
+    detailRefs = refs;
+    const body = $('#detail-body');
+    body.hidden = false;
+    body.replaceChildren(refs.root);
+    $('#detail-empty').hidden = true;
+    updateDetail(job, logs);
+  }
+
+  function buildDetailShell(job) {
+    const status = h('span', { class: 'pill lg' });
+    const started = h('span', { text: fmtDate(job.startedAt || job.createdAt) });
+    const duration = h('span', { text: durationOf(job) });
+    const openLink = h('a', { class: 'btn link', target: '_blank', rel: 'noopener', href: '#' }, 'Open Preview');
+    const downloadLink = h('a', { class: 'btn link subtle', href: '#' }, 'Download .tar.gz');
+    const errorSlot = h('div');
+    errorSlot.hidden = true;
+    const task = h('dd', { class: 'mono' }, '—');
+    const credits = h('dd', {}, '—');
+    const created = h('dd', {}, '—');
+    const finished = h('dd', {}, '—');
+    const live = h('span', { class: 'live' }, 'live');
+    const lineCount = h('span', { class: 'aside' });
+    const log = h('pre', { class: 'log', role: 'log', 'aria-live': 'off', tabindex: '0' });
+    const filesBox = h('div', { class: 'files' });
+    const filesHint = h('p', { class: 'preview-hint' }, 'No exported files yet.');
+    const summaryEl = h('div', { class: 'summary-block' });
+    const summaryWrap = h('section', {},
+      h('div', { class: 'section-label' }, h('h3', {}, 'Summary')),
+      summaryEl);
+    summaryWrap.hidden = true;
+    const previewMount = h('div');
+    const previewSection = h('section', {},
+      h('div', { class: 'section-label' },
+        h('h3', {}, 'Live preview'),
+        h('span', { class: 'aside' }, 'sandboxed iframe')),
+      previewMount);
+    previewSection.hidden = true;
+
+    const head = h('div', { class: 'detail-head' },
+      h('div', {},
+        h('div', { class: 'detail-title' },
+          h('h2', { id: 'detail-title', text: job.id }),
+          status),
+        h('div', { class: 'detail-sub' },
+          h('span', {}, h('span', { class: 'k' }, 'template '), h('code', { text: job.templateId || '—' })),
+          h('span', {}, h('span', { class: 'k' }, 'started '), started),
+          h('span', {}, h('span', { class: 'k' }, 'duration '), duration))),
+      h('div', { class: 'detail-actions' }, openLink, downloadLink));
+
+    const root = h('div', { class: 'detail-inner' },
+      head,
+      h('div', { class: 'detail-body' },
+        errorSlot,
+        h('section', {},
+          h('div', { class: 'section-label' }, h('h3', {}, 'Prompt')),
+          h('div', { class: 'prompt-block', text: job.prompt || '(no prompt)' })),
+        summaryWrap,
+        h('dl', { class: 'meta-grid' },
+          h('div', { class: 'meta-cell' }, h('dt', {}, 'Agent task'), task),
+          h('div', { class: 'meta-cell' }, h('dt', {}, 'Credits charged'), credits),
+          h('div', { class: 'meta-cell' }, h('dt', {}, 'Created'), created),
+          h('div', { class: 'meta-cell' }, h('dt', {}, 'Finished'), finished)),
+        h('section', {},
+          h('div', { class: 'section-label' }, h('h3', {}, 'Live log'), lineCount),
+          h('div', { class: 'log-wrap' },
+            h('div', { class: 'log-bar' },
+              h('span', { class: 'dots', 'aria-hidden': 'true' }, h('i'), h('i'), h('i')),
+              h('span', { class: 'log-name' }, 'agentforge · run.log'),
+              live),
+            log)),
+        h('section', {},
+          h('div', { class: 'section-label' }, h('h3', {}, 'Exported files')),
+          filesBox,
+          filesHint),
+        previewSection));
+
+    return {
+      id: job.id, root, status, started, duration, openLink, downloadLink, errorSlot,
+      task, credits, created, finished, live, lineCount, log, filesBox, filesHint, filesKey: null,
+      summaryWrap, summaryEl, previewSection, previewMount, previewFrame: null,
+    };
+  }
+
+  function updateDetail(job, logs) {
+    const r = detailRefs;
+    if (!r || r.id !== job.id) return;
+    paintPill(r.status, job.status);
+    r.started.textContent = fmtDate(job.startedAt || job.createdAt);
+    r.duration.textContent = durationOf(job);
+    r.task.textContent = job.axTaskName || '—';
+    r.credits.textContent = job.creditsCharged != null ? String(job.creditsCharged) : '—';
+    r.created.textContent = fmtDate(job.createdAt);
+    r.finished.textContent = job.finishedAt ? fmtDate(job.finishedAt) : '—';
+
+    r.errorSlot.hidden = !job.error;
+    r.errorSlot.replaceChildren();
+    if (job.error) {
+      r.errorSlot.append(h('div', { class: 'error-banner', role: 'alert' },
+        h('span', { class: 'error-ico', 'aria-hidden': 'true' }, '!'),
+        h('div', {},
+          h('strong', {}, job.status === 'failed' ? 'Job failed' : 'Error'),
+          h('code', {}, job.error))));
+    }
+
+    r.summaryWrap.hidden = !job.summary;
+    if (job.summary) r.summaryEl.textContent = job.summary;
+
+    if (Array.isArray(logs)) {
+      const text = logs.join('\n');
+      if (r.log.textContent !== text) {
+        const stick = r.log.scrollHeight - r.log.scrollTop - r.log.clientHeight < 48;
+        r.log.textContent = text;
+        if (stick) r.log.scrollTop = r.log.scrollHeight;
+      }
+      r.lineCount.textContent = logs.length ? `${logs.length} lines` : '';
+    }
+
+    const active = isActive(job.status);
+    r.live.className = active ? 'live' : 'live off';
+    r.live.textContent = active ? 'live' : 'closed';
+
+    const files = Array.isArray(job.files) ? job.files : [];
+    const filesKey = files.join('\u0000');
+    if (r.filesKey !== filesKey) {
+      r.filesKey = filesKey;
+      r.filesBox.replaceChildren(...files.map((f) => h('span', { class: 'file-chip', text: f })));
+      r.filesHint.hidden = files.length > 0;
+    }
+
+    r.openLink.hidden = !hasIndex(files);
+    r.openLink.href = previewUrl(job.id);
+    r.downloadLink.href = downloadUrl(job.id);
+    syncPreview(r, job);
+  }
+
+  function syncPreview(r, job) {
+    const has = hasIndex(job.files);
+    if (has) {
+      if (!r.previewFrame) {
+        r.previewFrame = h('iframe', {
+          src: previewUrl(job.id),
+          title: `Live preview of ${job.id}`,
+          sandbox: '',
+          loading: 'lazy',
+        });
+        r.previewMount.replaceChildren(h('div', { class: 'preview-grid' },
+          h('div', { class: 'preview-frame' }, r.previewFrame)));
+      }
+      r.previewSection.hidden = false;
+    } else {
+      r.previewSection.hidden = true;
+      if (r.previewFrame) {
+        r.previewFrame = null;
+        r.previewMount.replaceChildren();
+      }
+    }
+  }
+
+  function closeStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+  }
+
+  function openStream(id) {
+    closeStream();
+    if (!state.apiKey || !isActive(state.selectedJob && state.selectedJob.status)) return;
+    const es = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events?api_key=${encodeURIComponent(state.apiKey)}`);
+    state.eventSource = es;
+    let failures = 0;
+
+    const onUpdate = (event) => {
+      if (state.selectedJobId !== id || state.eventSource !== es) return;
+      let payload;
+      try { payload = JSON.parse(event.data); } catch (_) { return; }
+      const rawJob = payload && payload.job ? payload.job : payload;
+      if (!rawJob || typeof rawJob !== 'object') return;
+      const job = { ...rawJob };
+      if (job.id == null) job.id = id;
+      const logs = payload && Array.isArray(payload.logs)
+        ? payload.logs
+        : Array.isArray(rawJob.logs) ? rawJob.logs : null;
+      if (logs) job.logs = logs;
+      mergeJob(job);
+      const merged = state.jobs.find((j) => j.id === id) || job;
+      state.selectedJob = merged;
+      renderDetail(merged, logs);
+      updateJobCard(merged);
+      if (!isActive(merged.status)) {
+        closeStream();
+        loadMe();
+        loadJobs({ silent: true });
+      }
+    };
+
+    es.addEventListener('update', onUpdate);
+    es.onmessage = onUpdate;
+    es.onopen = () => { failures = 0; };
+    es.onerror = () => {
+      if (state.selectedJobId !== id || state.eventSource !== es) {
+        es.close();
+        return;
+      }
+      if (!isActive(state.selectedJob && state.selectedJob.status)) {
+        closeStream();
+        return;
+      }
+      failures += 1;
+      if (failures >= 6) {
+        closeStream();
+        showToast('Live updates disconnected. Pick the job again to retry.', 'error');
+      }
+    };
+  }
+
+  function setApiKey(raw, { toast = false } = {}) {
+    const key = String(raw || '').trim();
+    if (!key) {
+      showToast('Enter an API key first.', 'error');
+      return;
+    }
+    if (key === state.apiKey) {
+      updateKeyUI();
+      if (toast) showToast('That key is already active.');
+      return;
+    }
+    state.apiKey = key;
+    storeKey(key);
+    closeStream();
+    state.jobsSeq += 1;
+    state.detailSeq += 1;
+    state.me = null;
+    state.templates = [];
+    state.selectedTemplateId = null;
+    state.jobs = [];
+    state.jobsLoaded = false;
+    state.selectedJobId = null;
+    state.selectedJob = null;
+    state.submitting = false;
+    updateKeyUI();
+    clearDetail();
+    renderJobs();
+    $('#template-list').replaceChildren(h('p', { class: 'preview-hint' }, 'Loading templates…'));
+    $('#dynamic-fields').replaceChildren();
+    $('#form-error').hidden = true;
+    $('#jobs-tenant').textContent = 'Loading…';
+    updateSubmitCost();
+    setCredits(null);
+    if (toast) showToast('API key updated.', 'success');
+    loadAll();
+  }
+
+  function loadAll() {
+    return Promise.allSettled([loadMe(), loadTemplates(), loadJobs()]);
+  }
+
+  function pollActive() {
+    if (document.hidden || !state.apiKey) return;
+    if (state.jobs.some((j) => isActive(j.status))) loadJobs({ silent: true });
+    if (state.selectedJobId && isActive(state.selectedJob && state.selectedJob.status)) {
+      loadJobDetail(state.selectedJobId, { silent: true });
+    }
+  }
+
+  function init() {
+    state.apiKey = readStoredKey() || DEMO_KEYS[0];
+    updateKeyUI();
+    bindEvents();
+    updateSubmitCost();
+    setCredits(null);
+    $('#template-list').replaceChildren(h('p', { class: 'preview-hint' }, 'Loading templates…'));
+    loadAll();
+    setInterval(pollActive, 15000);
+  }
+
+  function bindEvents() {
+    $('#job-form').addEventListener('submit', submitJob);
+    $('#key-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      setApiKey($('#custom-key').value, { toast: true });
+    });
+    $$('.tenant-btn').forEach((btn) => btn.addEventListener('click', () => setApiKey(btn.dataset.key)));
+    $('#refresh-btn').addEventListener('click', () => {
+      const btn = $('#refresh-btn');
+      btn.classList.add('is-spinning');
+      Promise.allSettled([loadMe(), loadJobs()]).finally(() => {
+        setTimeout(() => btn.classList.remove('is-spinning'), 350);
+      });
+    });
+  }
+
+  init();
+})();

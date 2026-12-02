@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentforge
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentforge
+  namespace: agentforge
+  labels:
+    app: agentforge
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agentforge
+  template:
+    metadata:
+      labels:
+        app: agentforge
+    spec:
+      containers:
+        - name: server
+          image: ghcr.io/fzzzn/ax-agent-poc:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8090
+          env:
+            - name: ADDR
+              value: ":8090"
+            - name: DATA_DIR
+              value: /data
+            - name: MAX_CONCURRENT_JOBS
+              value: "2"
+            - name: JOB_TIMEOUT_SEC
+              value: "180"
+            - name: AX_WORKSPACE
+              value: omp-9router
+            - name: AX_GATEWAY
+              value: nine-router
+            - name: AX_MODEL
+              value: nine-router/deepseek-v4.1-flash-1017
+            - name: AX_RUNNER_IMAGE
+              value: ghcr.io/google/ax/ax-runner@sha256:0937ebe5ad2d8db6bb25e88ded44d2d65de1b1bd8f0a9a97c6bb3787407d9947
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: data
+          emptyDir: {}
+      # `ax` must be available inside this container (baked in or mounted), together
+      # with whatever kubeconfig/gateway credentials the CLI needs.
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentforge
+  namespace: agentforge
+  labels:
+    app: agentforge
+spec:
+  type: ClusterIP
+  selector:
+    app: agentforge
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
