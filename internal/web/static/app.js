@@ -31,6 +31,7 @@
       if (key === 'class') node.className = value;
       else if (key === 'text') node.textContent = value;
       else if (key === 'on') for (const [ev, fn] of Object.entries(value)) node.addEventListener(ev, fn);
+      else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2), value);
       else node.setAttribute(key, value === true ? '' : value);
     }
     for (const kid of kids.flat(Infinity)) {
@@ -199,7 +200,7 @@
       const cost = Number(t.creditCost) || 0;
       list.append(h('button', {
         type: 'button', class: 'template-card', role: 'radio', 'aria-checked': selected ? 'true' : 'false',
-        onclick: () => selectTemplate(t.id),
+        on: { click: () => selectTemplate(t.id) },
       },
         h('span', { class: 't-name' }, t.name || t.id, h('span', { class: 't-cost' }, `${cost} ${cost === 1 ? 'credit' : 'credits'}`)),
         h('span', { class: 't-desc' }, t.description || '')
@@ -355,7 +356,7 @@
         type: 'button', class: 'job-card', 'data-job-id': job.id,
         'aria-current': job.id === state.selectedJobId ? 'true' : null,
         title: job.prompt || '',
-        onclick: () => selectJob(job.id),
+        on: { click: () => selectJob(job.id) },
       },
         h('span', { class: 'job-card-top' },
           h('span', { class: 'job-id', text: job.id }),
