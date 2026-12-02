@@ -1,98 +1,193 @@
 package auth
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/fzzzn/ax-agent-poc/internal/db"
 )
 
-func TestSeedPersistAndCredits(t *testing.T) {
-	dir := t.TempDir()
-	store, err := Open(dir)
+func openTestService(t *testing.T) *Service {
+	t.Helper()
+	database, err := db.Open("", t.TempDir())
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.Migrate(context.Background()); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	return New(database, Config{
+		SignupCredits:   10,
+		SessionTTL:      time.Hour,
+		DefaultAtespace: "default",
+	})
+}
+
+func TestRegisterLoginSessionsAndAPIKeys(t *testing.T) {
+	ctx := context.Background()
+	svc := openTestService(t)
+
+	if _, err := svc.Register(ctx, "bad-email", "password123", "Bad"); !errors.Is(err, ErrInvalidEmail) {
+		t.Fatalf("Register invalid email = %v, want ErrInvalidEmail", err)
+	}
+	if _, err := svc.Register(ctx, "alice@example.com", "short", "Alice"); !errors.Is(err, ErrWeakPassword) {
+		t.Fatalf("Register weak pw = %v, want ErrWeakPassword", err)
 	}
 
-	demo, ok := store.GetByKey("af_demo_key_001")
-	if !ok {
-		t.Fatal("demo tenant missing")
-	}
-	if demo.Tenant != "demo" || demo.Atespace != "default" || demo.Credits != 10 {
-		t.Fatalf("demo tenant = %+v", demo)
-	}
-	pro, ok := store.GetByKey("af_pro_key_002")
-	if !ok {
-		t.Fatal("pro tenant missing")
-	}
-	if pro.Tenant != "acme" || pro.Credits != 25 {
-		t.Fatalf("pro tenant = %+v", pro)
-	}
-	if _, ok := store.GetByKey("nope"); ok {
-		t.Fatal("unknown key resolved")
-	}
-
-	if err := store.DeductCredit("af_demo_key_001", 3); err != nil {
-		t.Fatalf("DeductCredit: %v", err)
-	}
-	if err := store.RefundCredit("af_demo_key_001", 2); err != nil {
-		t.Fatalf("RefundCredit: %v", err)
-	}
-	if got, _ := store.GetByKey("af_demo_key_001"); got.Credits != 9 {
-		t.Fatalf("credits after deduct/refund = %d, want 9", got.Credits)
-	}
-
-	reloaded, err := Open(dir)
+	u, err := svc.Register(ctx, "Alice@Example.com", "supersecret9", "Alice")
 	if err != nil {
-		t.Fatalf("reopen: %v", err)
+		t.Fatalf("Register: %v", err)
 	}
-	if got, _ := reloaded.GetByKey("af_demo_key_001"); got.Credits != 9 {
-		t.Fatalf("persisted credits = %d, want 9", got.Credits)
+	if u.Email != "alice@example.com" || u.Credits != 10 {
+		t.Fatalf("unexpected user: %+v", u)
 	}
-	if err := reloaded.DeductCredit("af_demo_key_001", 9); err != nil {
-		t.Fatalf("drain credits: %v", err)
+	if _, err := svc.Register(ctx, "alice@example.com", "supersecret9", "Alice"); !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("duplicate Register = %v, want ErrEmailTaken", err)
 	}
-	if err := reloaded.DeductCredit("af_demo_key_001", 1); !errors.Is(err, ErrInsufficientCredits) {
-		t.Fatalf("overdraft error = %v, want ErrInsufficientCredits", err)
+
+	if _, err := svc.AuthenticatePassword(ctx, "alice@example.com", "wrongpass"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("wrong password = %v, want ErrInvalidCredentials", err)
 	}
-	if err := reloaded.DeductCredit("missing", 1); !errors.Is(err, ErrUnknownKey) {
-		t.Fatalf("unknown key error = %v, want ErrUnknownKey", err)
+	authed, err := svc.AuthenticatePassword(ctx, "alice@example.com", "supersecret9")
+	if err != nil || authed.ID != u.ID {
+		t.Fatalf("AuthenticatePassword = %+v, %v", authed, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "tenants.json")); err != nil {
-		t.Fatalf("tenants.json missing: %v", err)
+
+	// Sessions
+	tok, _, err := svc.CreateSession(ctx, u.ID, "test-agent", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	sessUser, err := svc.ValidateSession(ctx, tok)
+	if err != nil || sessUser.ID != u.ID {
+		t.Fatalf("ValidateSession = %+v, %v", sessUser, err)
+	}
+	if err := svc.DeleteSession(ctx, tok); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if _, err := svc.ValidateSession(ctx, tok); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ValidateSession after delete = %v, want ErrUnauthorized", err)
+	}
+
+	// API Keys
+	rawKey, info, err := svc.CreateAPIKey(ctx, u.ID, "CI key")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	keyUser, err := svc.ValidateAPIKey(ctx, rawKey)
+	if err != nil || keyUser.ID != u.ID {
+		t.Fatalf("ValidateAPIKey = %+v, %v", keyUser, err)
+	}
+	keys, err := svc.ListAPIKeys(ctx, u.ID)
+	if err != nil || len(keys) != 1 || keys[0].ID != info.ID {
+		t.Fatalf("ListAPIKeys = %+v, %v", keys, err)
+	}
+	if err := svc.RevokeAPIKey(ctx, u.ID, info.ID); err != nil {
+		t.Fatalf("RevokeAPIKey: %v", err)
+	}
+	if _, err := svc.ValidateAPIKey(ctx, rawKey); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ValidateAPIKey after revoke = %v, want ErrUnauthorized", err)
 	}
 }
 
-func TestConcurrentDeductions(t *testing.T) {
-	store, err := Open(t.TempDir())
+func TestConcurrentCreditsAndLedger(t *testing.T) {
+	ctx := context.Background()
+	svc := openTestService(t)
+
+	u, err := svc.Register(ctx, "bob@example.com", "password123", "Bob")
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("Register: %v", err)
 	}
 
-	const attempts = 20
-	var (
-		wg        sync.WaitGroup
-		mu        sync.Mutex
-		successes int
-	)
-	wg.Add(attempts)
-	for range attempts {
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 16 {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := store.DeductCredit("af_demo_key_001", 1); err == nil {
-				mu.Lock()
-				successes++
-				mu.Unlock()
-			}
+			errs <- svc.DeductCredit(ctx, u.ID, "af-job", 1, "job_submit")
 		}()
 	}
 	wg.Wait()
+	close(errs)
 
-	if successes != 10 {
-		t.Fatalf("successful deductions = %d, want 10", successes)
+	var okCount, insufficient int
+	for err := range errs {
+		switch {
+		case err == nil:
+			okCount++
+		case errors.Is(err, ErrInsufficientCredits):
+			insufficient++
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
 	}
-	if got, _ := store.GetByKey("af_demo_key_001"); got.Credits != 0 {
-		t.Fatalf("remaining credits = %d, want 0", got.Credits)
+	if okCount != 10 || insufficient != 6 {
+		t.Fatalf("ok=%d insufficient=%d, want 10 and 6", okCount, insufficient)
+	}
+
+	if err := svc.RefundCredit(ctx, u.ID, "af-job", 2, "job_failed"); err != nil {
+		t.Fatalf("RefundCredit: %v", err)
+	}
+	got, err := svc.GetUserByID(ctx, u.ID)
+	if err != nil || got.Credits != 2 {
+		t.Fatalf("Credits = %d, %v (want 2)", got.Credits, err)
+	}
+	ledger, err := svc.ListLedger(ctx, u.ID, 50)
+	if err != nil || len(ledger) != 12 {
+		t.Fatalf("Ledger len = %d, %v (want 12)", len(ledger), err)
+	}
+}
+
+func TestGitHubOAuthAndUpsert(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/oauth/access_token":
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "gho_test_token"})
+		case "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 4242, "login": "octocat", "name": "The Octocat", "email": ""})
+		case "/user/emails":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"email": "octo@github.com", "primary": true, "verified": true},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	gh := &GitHubOAuth{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://127.0.0.1/cb",
+		AuthURL:      srv.URL + "/login/oauth/authorize",
+		TokenURL:     srv.URL + "/login/oauth/access_token",
+		APIBaseURL:   srv.URL,
+		HTTPClient:   srv.Client(),
+	}
+	ctx := context.Background()
+	prof, err := gh.ExchangeAndFetchUser(ctx, "code-123")
+	if err != nil {
+		t.Fatalf("ExchangeAndFetchUser: %v", err)
+	}
+	if prof.ID != "4242" || prof.Email != "octo@github.com" {
+		t.Fatalf("profile = %+v", prof)
+	}
+
+	svc := openTestService(t)
+	u1, err := svc.UpsertGitHubUser(ctx, prof.ID, prof.Email, prof.Name)
+	if err != nil || u1.Credits != 10 || !u1.HasGitHub {
+		t.Fatalf("UpsertGitHubUser 1 = %+v, %v", u1, err)
+	}
+	u2, err := svc.UpsertGitHubUser(ctx, prof.ID, prof.Email, prof.Name)
+	if err != nil || u2.ID != u1.ID {
+		t.Fatalf("UpsertGitHubUser 2 = %+v, %v", u2, err)
 	}
 }

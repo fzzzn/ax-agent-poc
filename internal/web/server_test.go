@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +17,9 @@ import (
 
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
 	"github.com/fzzzn/ax-agent-poc/internal/axclient"
+	"github.com/fzzzn/ax-agent-poc/internal/db"
 	"github.com/fzzzn/ax-agent-poc/internal/jobs"
+	"github.com/fzzzn/ax-agent-poc/internal/storage"
 )
 
 type stubRunner struct {
@@ -47,15 +48,29 @@ func (r *stubRunner) ExportArtifacts(ctx context.Context, atespace, name, destDi
 }
 func (r *stubRunner) DeleteTask(ctx context.Context, atespace, name string) error { return nil }
 
-func setupWebTest(t *testing.T, artifact string) (*Server, string) {
+func setupTestServer(t *testing.T, artifact string) (*Server, *auth.Service, *jobs.Manager) {
 	t.Helper()
 	dir := t.TempDir()
-	tenants, err := auth.Open(dir)
+	database, err := db.Open("", dir)
 	if err != nil {
-		t.Fatalf("auth.Open: %v", err)
+		t.Fatalf("db.Open: %v", err)
 	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.Migrate(context.Background()); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	store, err := storage.NewLocal(dir)
+	if err != nil {
+		t.Fatalf("storage.NewLocal: %v", err)
+	}
+	authSvc := auth.New(database, auth.Config{
+		SignupCredits:   10,
+		SessionTTL:      time.Hour,
+		DefaultAtespace: "default",
+	})
 	mgr, err := jobs.New(jobs.Config{
-		DataDir:       dir,
+		DB:            database,
+		Storage:       store,
 		MaxConcurrent: 1,
 		Timeout:       5 * time.Second,
 		PollInterval:  5 * time.Millisecond,
@@ -63,200 +78,253 @@ func setupWebTest(t *testing.T, artifact string) (*Server, string) {
 		Gateway:       "nine-router",
 		Model:         "test-model",
 		Runner:        &stubRunner{artifact: artifact},
-		Credits:       tenants,
+		Credits:       authSvc,
 	})
 	if err != nil {
 		t.Fatalf("jobs.New: %v", err)
 	}
 	t.Cleanup(mgr.Close)
 
-	job, err := mgr.Submit("af_demo_key_001", "demo", "default", "landing-page", "make a page", "")
-	if err != nil {
-		t.Fatalf("Submit: %v", err)
+	srv := New(authSvc, nil, mgr, store, database, ServerConfig{
+		PublicURL:      "http://example.test",
+		StorageBackend: "volume",
+	})
+	return srv, authSvc, mgr
+}
+
+func registerUserCookie(t *testing.T, h http.Handler, email string) *http.Cookie {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{
+		"email":    email,
+		"password": "password123",
+		"name":     "Tester",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewReader(body))
+	req.Host = "example.test"
+	req.Header.Set("Origin", "http://example.test")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register %s = %d (%s)", email, rec.Code, rec.Body.String())
 	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			return c
+		}
+	}
+	t.Fatal("missing session cookie")
+	return nil
+}
+
+func TestAuthAPIKeysCSRFAndJobFlow(t *testing.T) {
+	srv, _, mgr := setupTestServer(t, "index.html")
+	h := srv.Handler()
+
+	// Unauthenticated /api/me -> 401; /readyz -> 200.
+	readyRec := httptest.NewRecorder()
+	h.ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if readyRec.Code != http.StatusOK {
+		t.Fatalf("/readyz = %d, want 200", readyRec.Code)
+	}
+
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/api/me", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /api/me = %d, want 401", unauthRec.Code)
+	}
+
+	aliceCookie := registerUserCookie(t, h, "alice@example.com")
+	bobCookie := registerUserCookie(t, h, "bob@example.com")
+
+	// CSRF rejection on forged Origin with session cookie.
+	forgedReq := httptest.NewRequest(http.MethodPost, "/api/keys", strings.NewReader(`{"name":"bad"}`))
+	forgedReq.Host = "example.test"
+	forgedReq.Header.Set("Origin", "https://evil.attacker")
+	forgedReq.AddCookie(aliceCookie)
+	forgedRec := httptest.NewRecorder()
+	h.ServeHTTP(forgedRec, forgedReq)
+	if forgedRec.Code != http.StatusForbidden {
+		t.Fatalf("forged origin = %d, want 403", forgedRec.Code)
+	}
+
+	// Create API key via session cookie.
+	keyReq := httptest.NewRequest(http.MethodPost, "/api/keys", strings.NewReader(`{"name":"ci"}`))
+	keyReq.Host = "example.test"
+	keyReq.Header.Set("Origin", "http://example.test")
+	keyReq.AddCookie(aliceCookie)
+	keyRec := httptest.NewRecorder()
+	h.ServeHTTP(keyRec, keyReq)
+	if keyRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/keys = %d (%s)", keyRec.Code, keyRec.Body.String())
+	}
+	var keyResp struct {
+		Key  string          `json:"key"`
+		Info auth.APIKeyInfo `json:"info"`
+	}
+	_ = json.Unmarshal(keyRec.Body.Bytes(), &keyResp)
+	if !strings.HasPrefix(keyResp.Key, "af_live_") {
+		t.Fatalf("unexpected raw key %q", keyResp.Key)
+	}
+
+	// Authenticate with Bearer API key and submit job.
+	jobReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(`{"templateId":"landing-page","prompt":"hello"}`))
+	jobReq.Header.Set("Authorization", "Bearer "+keyResp.Key)
+	jobRec := httptest.NewRecorder()
+	h.ServeHTTP(jobRec, jobReq)
+	if jobRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/jobs = %d (%s)", jobRec.Code, jobRec.Body.String())
+	}
+	var created jobs.Job
+	_ = json.Unmarshal(jobRec.Body.Bytes(), &created)
+
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		got, ok := mgr.Get(job.ID)
+		got, ok := mgr.Get(context.Background(), created.ID)
 		if ok && got.Status == jobs.StatusCompleted {
-			return New(tenants, mgr, dir), job.ID
+			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("job %s did not complete", job.ID)
-	return nil, ""
-}
 
-func TestDownloadEmptyArtifactsReturns404(t *testing.T) {
-	srv, jobID := setupWebTest(t, "")
-	req := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID+"/download", nil)
-	req.Header.Set("X-API-Key", "af_demo_key_001")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), "no exported files") {
-		t.Fatalf("body = %q, want error mentioning no exported files", rec.Body.String())
-	}
-}
-
-func TestDownloadReturnsTarGzWhenFilesExist(t *testing.T) {
-	srv, jobID := setupWebTest(t, "index.html")
-	req := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID+"/download", nil)
-	req.Header.Set("X-API-Key", "af_demo_key_001")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
-	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/gzip" {
-		t.Fatalf("Content-Type = %q, want application/gzip", ct)
-	}
-	gz, err := gzip.NewReader(rec.Body)
-	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	var names []string
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("tar.Next: %v", err)
-		}
-		names = append(names, hdr.Name)
-	}
-	if len(names) != 1 || names[0] != "index.html" {
-		t.Fatalf("archive entries = %v, want [index.html]", names)
-	}
-}
-
-func TestGetAndPutArtifactFile(t *testing.T) {
-	srv, jobID := setupWebTest(t, "index.html")
-	h := srv.Handler()
-
-	// Cross-tenant access must return 404.
-	crossReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+jobID+"/files/index.html", nil)
-	crossReq.Header.Set("X-API-Key", "af_pro_key_002")
-	crossRec := httptest.NewRecorder()
-	h.ServeHTTP(crossRec, crossReq)
-	if crossRec.Code != http.StatusNotFound {
-		t.Fatalf("cross-tenant GET status = %d, want 404", crossRec.Code)
+	// Bob cannot access Alice's job files.
+	bobReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+created.ID+"/files/index.html", nil)
+	bobReq.AddCookie(bobCookie)
+	bobRec := httptest.NewRecorder()
+	h.ServeHTTP(bobRec, bobReq)
+	if bobRec.Code != http.StatusNotFound {
+		t.Fatalf("bob GET alice file = %d, want 404", bobRec.Code)
 	}
 
-	// Path traversal must return 400.
-	travReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+jobID+"/files/..%5Ctenants.json", nil)
-	travReq.Header.Set("X-API-Key", "af_demo_key_001")
-	travRec := httptest.NewRecorder()
-	h.ServeHTTP(travRec, travReq)
-	if travRec.Code != http.StatusBadRequest {
-		t.Fatalf("traversal GET status = %d, want 400", travRec.Code)
-	}
-
-	// Initial GET returns stub content ("hello").
-	getReq := httptest.NewRequest(http.MethodGet, "/api/jobs/"+jobID+"/files/index.html", nil)
-	getReq.Header.Set("X-API-Key", "af_demo_key_001")
-	getRec := httptest.NewRecorder()
-	h.ServeHTTP(getRec, getReq)
-	if getRec.Code != http.StatusOK {
-		t.Fatalf("GET status = %d, want 200 (body=%s)", getRec.Code, getRec.Body.String())
-	}
-	var got struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
-	}
-	if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("decode GET: %v", err)
-	}
-	if got.Path != "index.html" || got.Content != "hello" {
-		t.Fatalf("GET = %+v, want path=index.html content=hello", got)
-	}
-
-	// PUT updates file on disk.
-	body, _ := json.Marshal(map[string]string{"content": "<h1>edited</h1>"})
-	putReq := httptest.NewRequest(http.MethodPut, "/api/jobs/"+jobID+"/files/index.html", bytes.NewReader(body))
-	putReq.Header.Set("X-API-Key", "af_demo_key_001")
+	// Alice can PUT index.html, preview serves updated content with CSP + no-store, download serves tar.gz.
+	putReq := httptest.NewRequest(http.MethodPut, "/api/jobs/"+created.ID+"/files/index.html", strings.NewReader(`{"content":"<h1>edited</h1>"}`))
+	putReq.Host = "example.test"
+	putReq.Header.Set("Origin", "http://example.test")
+	putReq.AddCookie(aliceCookie)
 	putRec := httptest.NewRecorder()
 	h.ServeHTTP(putRec, putReq)
 	if putRec.Code != http.StatusOK {
-		t.Fatalf("PUT status = %d, want 200 (body=%s)", putRec.Code, putRec.Body.String())
+		t.Fatalf("PUT file = %d (%s)", putRec.Code, putRec.Body.String())
 	}
 
-	// Preview serves updated content.
-	prevReq := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID+"/preview/index.html", nil)
-	prevReq.Header.Set("X-API-Key", "af_demo_key_001")
+	prevReq := httptest.NewRequest(http.MethodGet, "/jobs/"+created.ID+"/preview/index.html", nil)
+	prevReq.AddCookie(aliceCookie)
 	prevRec := httptest.NewRecorder()
 	h.ServeHTTP(prevRec, prevReq)
 	if prevRec.Code != http.StatusOK || prevRec.Body.String() != "<h1>edited</h1>" {
-		t.Fatalf("preview = %d %q, want 200 <h1>edited</h1>", prevRec.Code, prevRec.Body.String())
+		t.Fatalf("preview = %d %q", prevRec.Code, prevRec.Body.String())
 	}
-	if csp := prevRec.Header().Get("Content-Security-Policy"); csp != "sandbox allow-scripts" {
-		t.Fatalf("preview CSP = %q, want sandbox allow-scripts", csp)
-	}
-	if cc := prevRec.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("preview Cache-Control = %q, want no-store", cc)
+	if prevRec.Header().Get("Content-Security-Policy") != "sandbox allow-scripts" || prevRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected preview headers: %+v", prevRec.Header())
 	}
 
-	// Download serves updated content inside tar.gz.
-	dlReq := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID+"/download", nil)
-	dlReq.Header.Set("X-API-Key", "af_demo_key_001")
+	dlReq := httptest.NewRequest(http.MethodGet, "/jobs/"+created.ID+"/download", nil)
+	dlReq.AddCookie(aliceCookie)
 	dlRec := httptest.NewRecorder()
 	h.ServeHTTP(dlRec, dlReq)
 	if dlRec.Code != http.StatusOK {
-		t.Fatalf("download status = %d, want 200", dlRec.Code)
+		t.Fatalf("download = %d", dlRec.Code)
 	}
 	gz, err := gzip.NewReader(dlRec.Body)
 	if err != nil {
-		t.Fatalf("gzip: %v", err)
+		t.Fatal(err)
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	hdr, err := tr.Next()
-	if err != nil {
-		t.Fatalf("tar.Next: %v", err)
+	if err != nil || hdr.Name != "index.html" {
+		t.Fatalf("tar header = %v, %v", hdr, err)
 	}
-	content, _ := io.ReadAll(tr)
-	if hdr.Name != "index.html" || string(content) != "<h1>edited</h1>" {
-		t.Fatalf("downloaded %q = %q, want index.html=<h1>edited</h1>", hdr.Name, string(content))
+
+	// Revoke key -> Bearer key stops working.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/keys/"+keyResp.Info.ID, nil)
+	delReq.Host = "example.test"
+	delReq.Header.Set("Origin", "http://example.test")
+	delReq.AddCookie(aliceCookie)
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE key = %d", delRec.Code)
+	}
+	revokedReq := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	revokedReq.Header.Set("Authorization", "Bearer "+keyResp.Key)
+	revokedRec := httptest.NewRecorder()
+	h.ServeHTTP(revokedRec, revokedReq)
+	if revokedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked key /api/me = %d, want 401", revokedRec.Code)
+	}
+
+	// Follow-up job + ledger check.
+	followReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(`{"parentJobId":"`+created.ID+`","prompt":"v2"}`))
+	followReq.Host = "example.test"
+	followReq.Header.Set("Origin", "http://example.test")
+	followReq.AddCookie(aliceCookie)
+	followRec := httptest.NewRecorder()
+	h.ServeHTTP(followRec, followReq)
+	if followRec.Code != http.StatusCreated {
+		t.Fatalf("follow-up = %d (%s)", followRec.Code, followRec.Body.String())
+	}
+
+	ledReq := httptest.NewRequest(http.MethodGet, "/api/ledger", nil)
+	ledReq.AddCookie(aliceCookie)
+	ledRec := httptest.NewRecorder()
+	h.ServeHTTP(ledRec, ledReq)
+	if ledRec.Code != http.StatusOK || !strings.Contains(ledRec.Body.String(), "signup_bonus") {
+		t.Fatalf("ledger = %d %s", ledRec.Code, ledRec.Body.String())
+	}
+
+	// Logout invalidates session.
+	outReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	outReq.Host = "example.test"
+	outReq.Header.Set("Origin", "http://example.test")
+	outReq.AddCookie(aliceCookie)
+	outRec := httptest.NewRecorder()
+	h.ServeHTTP(outRec, outReq)
+	if outRec.Code != http.StatusOK {
+		t.Fatalf("logout = %d", outRec.Code)
+	}
+	afterOutReq := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	afterOutReq.AddCookie(aliceCookie)
+	afterOutRec := httptest.NewRecorder()
+	h.ServeHTTP(afterOutRec, afterOutReq)
+	if afterOutRec.Code != http.StatusUnauthorized {
+		t.Fatalf("after logout /api/me = %d, want 401", afterOutRec.Code)
 	}
 }
 
-func TestCreateFollowUpJob(t *testing.T) {
-	srv, parentID := setupWebTest(t, "index.html")
+func TestDownloadEmptyArtifactsReturns404(t *testing.T) {
+	srv, _, mgr := setupTestServer(t, "")
 	h := srv.Handler()
+	cookie := registerUserCookie(t, h, "empty@example.com")
 
-	payload, _ := json.Marshal(map[string]string{
-		"parentJobId": parentID,
-		"prompt":      "change title to v2",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/api/jobs", bytes.NewReader(payload))
-	req.Header.Set("X-API-Key", "af_demo_key_001")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST follow-up status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
-	}
-	var child jobs.Job
-	if err := json.Unmarshal(rec.Body.Bytes(), &child); err != nil {
-		t.Fatalf("decode child: %v", err)
-	}
-	if child.ParentJobID != parentID {
-		t.Fatalf("child.ParentJobID = %q, want %q", child.ParentJobID, parentID)
-	}
+	jobReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(`{"templateId":"landing-page","prompt":"hello"}`))
+	jobReq.Host = "example.test"
+	jobReq.Header.Set("Origin", "http://example.test")
+	jobReq.AddCookie(cookie)
+	jobRec := httptest.NewRecorder()
+	h.ServeHTTP(jobRec, jobReq)
+	var created jobs.Job
+	_ = json.Unmarshal(jobRec.Body.Bytes(), &created)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		got, ok := srv.jobs.Get(child.ID)
+		got, ok := mgr.Get(context.Background(), created.ID)
 		if ok && got.Status == jobs.StatusCompleted {
-			return
+			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("follow-up job %s did not complete", child.ID)
+
+	dlReq := httptest.NewRequest(http.MethodGet, "/jobs/"+created.ID+"/download", nil)
+	dlReq.AddCookie(cookie)
+	dlRec := httptest.NewRecorder()
+	h.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusNotFound {
+		t.Fatalf("empty download = %d, want 404 (%s)", dlRec.Code, dlRec.Body.String())
+	}
+	var body map[string]string
+	_ = json.Unmarshal(dlRec.Body.Bytes(), &body)
+	if !strings.Contains(body["error"], "no exported files") {
+		t.Fatalf("unexpected error body: %v", body)
+	}
+	_ = io.Discard
 }

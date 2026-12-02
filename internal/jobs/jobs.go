@@ -1,25 +1,25 @@
-// Package jobs implements templates, a persistent FIFO queue, and the sandbox
-// job lifecycle (run, poll, export artifacts, clean up).
+// Package jobs implements templates, a SQL-persisted FIFO queue, and the
+// sandbox job lifecycle (run, poll, export artifacts to storage, clean up).
 package jobs
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fzzzn/ax-agent-poc/internal/axclient"
+	"github.com/fzzzn/ax-agent-poc/internal/db"
+	"github.com/fzzzn/ax-agent-poc/internal/storage"
 )
 
 // Status is a job lifecycle state.
@@ -52,7 +52,7 @@ type Template struct {
 // Job is a persisted job record.
 type Job struct {
 	ID             string     `json:"id"`
-	Tenant         string     `json:"tenant"`
+	UserID         string     `json:"userId"`
 	TemplateID     string     `json:"templateId"`
 	ParentJobID    string     `json:"parentJobId,omitempty"`
 	Status         Status     `json:"status"`
@@ -110,7 +110,7 @@ var templatesByID = func() map[string]Template {
 	return m
 }()
 
-// Errors returned by Submit.
+// Errors returned by Submit and SubmitFollowUp.
 var (
 	ErrUnknownTemplate = errors.New("jobs: unknown template")
 	ErrInvalidRepoURL  = errors.New("jobs: repo url must start with https://github.com/")
@@ -119,15 +119,16 @@ var (
 	ErrParentActive    = errors.New("jobs: parent job is still running")
 )
 
-// CreditStore is the subset of auth.Store the manager needs.
+// CreditStore is the subset of auth.Service the manager needs.
 type CreditStore interface {
-	DeductCredit(key string, n int) error
-	RefundCredit(key string, n int) error
+	DeductCredit(ctx context.Context, userID, jobID string, n int, reason string) error
+	RefundCredit(ctx context.Context, userID, jobID string, n int, reason string) error
 }
 
 // Config wires the manager dependencies and limits.
 type Config struct {
-	DataDir       string
+	DB            *db.DB
+	Storage       storage.Store
 	MaxConcurrent int
 	Timeout       time.Duration
 	PollInterval  time.Duration
@@ -140,8 +141,7 @@ type Config struct {
 
 type queuedJob struct {
 	id          string
-	apiKey      string
-	tenant      string
+	userID      string
 	atespace    string
 	templateID  string
 	prompt      string
@@ -149,32 +149,32 @@ type queuedJob struct {
 	parentJobID string
 }
 
-// Manager owns the queue, workers, and persisted job records.
+// Manager owns the queue, workers, and SQL-persisted job records.
 type Manager struct {
 	cfg           Config
-	dataDir       string
+	db            *db.DB
+	storage       storage.Store
 	poll          time.Duration
 	maxConcurrent int
 	ctx           context.Context
 	cancel        context.CancelFunc
 	queue         chan queuedJob
 	wg            sync.WaitGroup
-
-	mu    sync.Mutex
-	jobs  map[string]*Job
-	order []string // creation order
 }
 
-// New loads persisted jobs, marks interrupted ones failed, and starts workers.
+// New recovers interrupted jobs, refunds their credits, and starts worker goroutines.
 func New(cfg Config) (*Manager, error) {
+	if cfg.DB == nil {
+		return nil, errors.New("jobs: nil db")
+	}
+	if cfg.Storage == nil {
+		return nil, errors.New("jobs: nil storage")
+	}
 	if cfg.Runner == nil {
 		return nil, errors.New("jobs: nil runner")
 	}
 	if cfg.Credits == nil {
 		return nil, errors.New("jobs: nil credit store")
-	}
-	if cfg.DataDir == "" {
-		cfg.DataDir = "./data"
 	}
 	if cfg.MaxConcurrent < 1 {
 		cfg.MaxConcurrent = 1
@@ -185,19 +185,17 @@ func New(cfg Config) (*Manager, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 2 * time.Second
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "artifacts"), 0o755); err != nil {
-		return nil, fmt.Errorf("jobs: create data dir: %w", err)
-	}
+
 	m := &Manager{
 		cfg:           cfg,
-		dataDir:       cfg.DataDir,
+		db:            cfg.DB,
+		storage:       cfg.Storage,
 		poll:          cfg.PollInterval,
 		maxConcurrent: cfg.MaxConcurrent,
 		queue:         make(chan queuedJob, 256),
-		jobs:          make(map[string]*Job),
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
-	if err := m.load(); err != nil {
+	if err := m.recoverInterrupted(context.Background()); err != nil {
 		m.cancel()
 		return nil, err
 	}
@@ -223,35 +221,23 @@ func TemplateByID(id string) (Template, bool) {
 func (m *Manager) MaxConcurrent() int { return m.maxConcurrent }
 
 // Submit deducts the template cost, records the job, and enqueues it.
-func (m *Manager) Submit(apiKey, tenant, atespace, templateID, prompt, repoURL string) (*Job, error) {
-	return m.submitJob(apiKey, tenant, atespace, templateID, prompt, repoURL, "")
+func (m *Manager) Submit(ctx context.Context, userID, atespace, templateID, prompt, repoURL string) (*Job, error) {
+	return m.submitJob(ctx, userID, atespace, templateID, prompt, repoURL, "")
 }
 
 // SubmitFollowUp creates a child job seeded with parentJobID's exported files.
-func (m *Manager) SubmitFollowUp(apiKey, tenant, atespace, parentJobID, prompt string) (*Job, error) {
-	m.mu.Lock()
-	parent, ok := m.jobs[parentJobID]
-	var tplID, repoURL string
-	var active bool
-	if ok && parent.Tenant == tenant {
-		tplID = parent.TemplateID
-		repoURL = parent.RepoURL
-		active = parent.Status == StatusQueued || parent.Status == StatusRunning
-	} else {
-		ok = false
-	}
-	m.mu.Unlock()
-
-	if !ok {
+func (m *Manager) SubmitFollowUp(ctx context.Context, userID, atespace, parentJobID, prompt string) (*Job, error) {
+	parent, ok := m.Get(ctx, parentJobID)
+	if !ok || parent.UserID != userID {
 		return nil, ErrParentNotFound
 	}
-	if active {
+	if parent.Status == StatusQueued || parent.Status == StatusRunning {
 		return nil, ErrParentActive
 	}
-	return m.submitJob(apiKey, tenant, atespace, tplID, prompt, repoURL, parentJobID)
+	return m.submitJob(ctx, userID, atespace, parent.TemplateID, prompt, parent.RepoURL, parent.ID)
 }
 
-func (m *Manager) submitJob(apiKey, tenant, atespace, templateID, prompt, repoURL, parentJobID string) (*Job, error) {
+func (m *Manager) submitJob(ctx context.Context, userID, atespace, templateID, prompt, repoURL, parentJobID string) (*Job, error) {
 	tpl, ok := templatesByID[templateID]
 	if !ok {
 		return nil, ErrUnknownTemplate
@@ -260,13 +246,15 @@ func (m *Manager) submitJob(apiKey, tenant, atespace, templateID, prompt, repoUR
 	if tpl.ID == "repo-review" && !strings.HasPrefix(repoURL, "https://github.com/") {
 		return nil, ErrInvalidRepoURL
 	}
-	if err := m.cfg.Credits.DeductCredit(apiKey, tpl.CreditCost); err != nil {
-		return nil, err
+	if atespace == "" {
+		atespace = "default"
 	}
+
 	jobID := "af-" + newJobID()
+	now := time.Now().UTC()
 	job := &Job{
 		ID:             jobID,
-		Tenant:         tenant,
+		UserID:         userID,
 		TemplateID:     tpl.ID,
 		ParentJobID:    parentJobID,
 		Status:         StatusQueued,
@@ -274,20 +262,27 @@ func (m *Manager) submitJob(apiKey, tenant, atespace, templateID, prompt, repoUR
 		RepoURL:        repoURL,
 		AXTaskName:     jobID,
 		CreditsCharged: tpl.CreditCost,
-		CreatedAt:      time.Now().UTC(),
+		CreatedAt:      now,
 	}
 
-	m.mu.Lock()
-	m.jobs[job.ID] = job
-	m.order = append(m.order, job.ID)
-	m.saveLocked()
-	snapshot := *job
-	m.mu.Unlock()
+	if _, err := m.db.ExecContext(
+		ctx,
+		m.db.Rebind(`INSERT INTO jobs (id, user_id, template_id, parent_job_id, status, prompt, repo_url, ax_task_name, credits_charged, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		job.ID, job.UserID, job.TemplateID, nullIfEmpty(job.ParentJobID), string(job.Status),
+		job.Prompt, job.RepoURL, job.AXTaskName, job.CreditsCharged, now.Format(time.RFC3339Nano),
+	); err != nil {
+		return nil, fmt.Errorf("jobs: insert job: %w", err)
+	}
+
+	if err := m.cfg.Credits.DeductCredit(ctx, userID, job.ID, tpl.CreditCost, "job_submit"); err != nil {
+		_, _ = m.db.ExecContext(context.Background(), m.db.Rebind(`DELETE FROM jobs WHERE id = ?`), job.ID)
+		return nil, err
+	}
 
 	item := queuedJob{
 		id:          job.ID,
-		apiKey:      apiKey,
-		tenant:      tenant,
+		userID:      userID,
 		atespace:    atespace,
 		templateID:  tpl.ID,
 		prompt:      prompt,
@@ -297,39 +292,48 @@ func (m *Manager) submitJob(apiKey, tenant, atespace, templateID, prompt, repoUR
 	select {
 	case m.queue <- item:
 	default:
-		_ = m.cfg.Credits.RefundCredit(apiKey, tpl.CreditCost)
-		m.mu.Lock()
-		delete(m.jobs, job.ID)
-		m.dropOrderLocked(job.ID)
-		m.saveLocked()
-		m.mu.Unlock()
+		_ = m.cfg.Credits.RefundCredit(context.Background(), userID, job.ID, tpl.CreditCost, "queue_full")
+		_, _ = m.db.ExecContext(context.Background(), m.db.Rebind(`DELETE FROM jobs WHERE id = ?`), job.ID)
 		return nil, ErrQueueFull
 	}
-	return &snapshot, nil
+	return job, nil
 }
 
 // Get returns a snapshot of a job.
-func (m *Manager) Get(id string) (Job, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	j, ok := m.jobs[id]
-	if !ok {
+func (m *Manager) Get(ctx context.Context, id string) (Job, bool) {
+	row := m.db.QueryRowContext(
+		ctx,
+		m.db.Rebind(`SELECT id, user_id, template_id, parent_job_id, status, prompt, repo_url, ax_task_name, exit_code, error, summary, logs_json, files_json, credits_charged, duration_sec, created_at, started_at, finished_at
+			FROM jobs WHERE id = ?`),
+		id,
+	)
+	j, err := scanJob(row)
+	if err != nil {
 		return Job{}, false
 	}
-	return *j, true
+	return j, true
 }
 
-// List returns tenant jobs newest-first.
-func (m *Manager) List(tenant string) []Job {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]Job, 0, len(m.order))
-	for i := len(m.order) - 1; i >= 0; i-- {
-		j := m.jobs[m.order[i]]
-		if j == nil || j.Tenant != tenant {
+// List returns user jobs newest-first.
+func (m *Manager) List(ctx context.Context, userID string) []Job {
+	rows, err := m.db.QueryContext(
+		ctx,
+		m.db.Rebind(`SELECT id, user_id, template_id, parent_job_id, status, prompt, repo_url, ax_task_name, exit_code, error, summary, logs_json, files_json, credits_charged, duration_sec, created_at, started_at, finished_at
+			FROM jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT 100`),
+		userID,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
 			continue
 		}
-		out = append(out, *j)
+		out = append(out, j)
 	}
 	return out
 }
@@ -362,18 +366,29 @@ func (m *Manager) execute(item queuedJob) {
 	defer cancel()
 
 	started := time.Now().UTC()
-	m.mu.Lock()
-	if j := m.jobs[item.id]; j != nil {
-		j.Status = StatusRunning
-		j.StartedAt = &started
-		m.saveLocked()
-	}
-	m.mu.Unlock()
+	_, _ = m.db.ExecContext(
+		context.Background(),
+		m.db.Rebind(`UPDATE jobs SET status = ?, started_at = ? WHERE id = ?`),
+		string(StatusRunning), started.Format(time.RFC3339Nano), item.id,
+	)
 
 	var seedDir string
 	if item.parentJobID != "" {
-		seedDir = filepath.Join(m.dataDir, "artifacts", item.parentJobID)
+		tmpSeed, err := os.MkdirTemp("", "agentforge-seed-*")
+		if err != nil {
+			m.refund(item, "seed_error")
+			m.finish(item.id, started, StatusFailed, 0, fmt.Sprintf("prepare seed dir: %v", err), nil, nil)
+			return
+		}
+		defer os.RemoveAll(tmpSeed)
+		if err := m.storage.DownloadDir(ctx, item.parentJobID, tmpSeed); err != nil {
+			m.refund(item, "seed_error")
+			m.finish(item.id, started, StatusFailed, 0, fmt.Sprintf("download parent artifacts: %v", err), nil, nil)
+			return
+		}
+		seedDir = tmpSeed
 	}
+
 	spec := axclient.TaskSpec{
 		Name:       item.id,
 		AteSpace:   item.atespace,
@@ -386,17 +401,18 @@ func (m *Manager) execute(item queuedJob) {
 		SeedDir:    seedDir,
 	}
 	if err := m.cfg.Runner.RunTask(ctx, spec); err != nil {
-		// The sandbox never started, so give the credit back.
-		m.refund(item)
-		m.finish(item.id, StatusFailed, 0, fmt.Sprintf("run task: %v", err), nil)
+		m.refund(item, "run_task_failed")
+		m.finish(item.id, started, StatusFailed, 0, fmt.Sprintf("run task: %v", err), nil, nil)
 		return
 	}
 
 	exitCode := 0
 	var runErr error
+	var lastLogs []string
 	for {
 		done, code, err := m.cfg.Runner.CheckDone(ctx, item.atespace, item.id)
 		if logs, logErr := m.cfg.Runner.ReadLogs(ctx, item.atespace, item.id); logErr == nil {
+			lastLogs = logs
 			m.setLogs(item.id, logs)
 		}
 		switch {
@@ -424,7 +440,18 @@ func (m *Manager) execute(item queuedJob) {
 	}
 
 	exportCtx, exportCancel := context.WithTimeout(context.Background(), 60*time.Second)
-	files, exportErr := m.cfg.Runner.ExportArtifacts(exportCtx, item.atespace, item.id, filepath.Join(m.dataDir, "artifacts", item.id))
+	var files []string
+	var exportErr error
+	exportDir, mkErr := os.MkdirTemp("", "agentforge-export-*")
+	if mkErr != nil {
+		exportErr = mkErr
+	} else {
+		defer os.RemoveAll(exportDir)
+		_, exportErr = m.cfg.Runner.ExportArtifacts(exportCtx, item.atespace, item.id, exportDir)
+		if exportErr == nil {
+			files, exportErr = m.storage.PutDir(exportCtx, item.id, exportDir)
+		}
+	}
 	exportCancel()
 
 	msg := ""
@@ -442,7 +469,7 @@ func (m *Manager) execute(item queuedJob) {
 	if runErr != nil || exportErr != nil {
 		status = StatusFailed
 	}
-	m.finish(item.id, status, exitCode, msg, files)
+	m.finish(item.id, started, status, exitCode, msg, lastLogs, files)
 }
 
 func (m *Manager) deleteTask(item queuedJob) {
@@ -453,126 +480,132 @@ func (m *Manager) deleteTask(item queuedJob) {
 	}
 }
 
-func (m *Manager) refund(item queuedJob) {
+func (m *Manager) refund(item queuedJob, reason string) {
 	tpl, ok := templatesByID[item.templateID]
 	if !ok {
 		return
 	}
-	if err := m.cfg.Credits.RefundCredit(item.apiKey, tpl.CreditCost); err != nil {
+	if err := m.cfg.Credits.RefundCredit(context.Background(), item.userID, item.id, tpl.CreditCost, reason); err != nil {
 		fmt.Fprintf(os.Stderr, "jobs: refund %s: %v\n", item.id, err)
-	} else {
-		m.mu.Lock()
-		if j := m.jobs[item.id]; j != nil {
-			j.CreditsCharged = 0
-			m.saveLocked()
-		}
-		m.mu.Unlock()
+		return
 	}
+	_, _ = m.db.ExecContext(context.Background(), m.db.Rebind(`UPDATE jobs SET credits_charged = 0 WHERE id = ?`), item.id)
 }
 
 func (m *Manager) setLogs(id string, logs []string) {
 	if len(logs) > 500 {
 		logs = logs[len(logs)-500:]
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	j := m.jobs[id]
-	if j == nil || slices.Equal(j.Logs, logs) {
-		return
-	}
-	j.Logs = logs
-	m.saveLocked()
+	raw, _ := json.Marshal(logs)
+	_, _ = m.db.ExecContext(context.Background(), m.db.Rebind(`UPDATE jobs SET logs_json = ? WHERE id = ?`), string(raw), id)
 }
 
-func (m *Manager) finish(id string, status Status, exitCode int, errMsg string, files []string) {
+func (m *Manager) finish(id string, started time.Time, status Status, exitCode int, errMsg string, logs, files []string) {
 	now := time.Now().UTC()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	j := m.jobs[id]
-	if j == nil {
-		return
-	}
-	j.Status = status
-	j.ExitCode = exitCode
-	j.Error = errMsg
-	j.Files = files
-	j.FinishedAt = &now
-	if j.StartedAt != nil {
-		j.DurationSec = math.Round(now.Sub(*j.StartedAt).Seconds()*10) / 10
-	}
-	for i := len(j.Logs) - 1; i >= 0; i-- {
-		if s := strings.TrimSpace(j.Logs[i]); s != "" {
-			j.Summary = s
+	duration := math.Round(now.Sub(started).Seconds()*10) / 10
+	summary := ""
+	for i := len(logs) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(logs[i]); s != "" {
+			summary = s
 			break
 		}
 	}
-	m.saveLocked()
+	if logs == nil {
+		logs = []string{}
+	}
+	if files == nil {
+		files = []string{}
+	}
+	logsJSON, _ := json.Marshal(logs)
+	filesJSON, _ := json.Marshal(files)
+
+	_, _ = m.db.ExecContext(
+		context.Background(),
+		m.db.Rebind(`UPDATE jobs SET status = ?, exit_code = ?, error = ?, summary = ?, logs_json = ?, files_json = ?, duration_sec = ?, finished_at = ? WHERE id = ?`),
+		string(status), exitCode, errMsg, summary, string(logsJSON), string(filesJSON), duration, now.Format(time.RFC3339Nano), id,
+	)
 }
 
-func (m *Manager) load() error {
-	raw, err := os.ReadFile(filepath.Join(m.dataDir, "jobs.json"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+func (m *Manager) recoverInterrupted(ctx context.Context) error {
+	rows, err := m.db.QueryContext(
+		ctx,
+		m.db.Rebind(`SELECT id, user_id, credits_charged FROM jobs WHERE status IN (?, ?)`),
+		string(StatusQueued), string(StatusRunning),
+	)
 	if err != nil {
-		return fmt.Errorf("jobs: read jobs.json: %w", err)
+		return fmt.Errorf("jobs: query interrupted: %w", err)
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
+	type stale struct {
+		id      string
+		userID  string
+		credits int
 	}
-	var loaded []Job
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return fmt.Errorf("jobs: parse jobs.json: %w", err)
-	}
-	now := time.Now().UTC()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := range loaded {
-		j := loaded[i]
-		if j.Status == StatusQueued || j.Status == StatusRunning {
-			j.Status = StatusFailed
-			j.Error = "interrupted by server restart"
-			j.FinishedAt = &now
+	var list []stale
+	for rows.Next() {
+		var s stale
+		if err := rows.Scan(&s.id, &s.userID, &s.credits); err != nil {
+			_ = rows.Close()
+			return err
 		}
-		cp := j
-		m.jobs[cp.ID] = &cp
-		m.order = append(m.order, cp.ID)
+		list = append(list, s)
 	}
-	m.saveLocked()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, s := range list {
+		if s.credits > 0 {
+			_ = m.cfg.Credits.RefundCredit(ctx, s.userID, s.id, s.credits, "server_restart_refund")
+		}
+		if _, err := m.db.ExecContext(
+			ctx,
+			m.db.Rebind(`UPDATE jobs SET status = ?, error = ?, credits_charged = 0, finished_at = ? WHERE id = ?`),
+			string(StatusFailed), "interrupted by server restart", nowStr, s.id,
+		); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (m *Manager) saveLocked() {
-	records := make([]Job, 0, len(m.order))
-	for _, id := range m.order {
-		if j := m.jobs[id]; j != nil {
-			records = append(records, *j)
-		}
-	}
-	raw, err := json.MarshalIndent(records, "", "  ")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "jobs: encode jobs: %v\n", err)
-		return
-	}
-	raw = append(raw, '\n')
-	jobsPath := filepath.Join(m.dataDir, "jobs.json")
-	tmp := jobsPath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "jobs: write %s: %v\n", tmp, err)
-		return
-	}
-	if err := os.Rename(tmp, jobsPath); err != nil {
-		fmt.Fprintf(os.Stderr, "jobs: rename %s: %v\n", tmp, err)
-	}
+type rowScanner interface {
+	Scan(dest ...any) error
 }
 
-func (m *Manager) dropOrderLocked(id string) {
-	for i, existing := range m.order {
-		if existing == id {
-			m.order = append(m.order[:i], m.order[i+1:]...)
-			return
+func scanJob(r rowScanner) (Job, error) {
+	var j Job
+	var parentID, startedStr, finishedStr sql.NullString
+	var statusStr, logsJSON, filesJSON, createdStr string
+	err := r.Scan(
+		&j.ID, &j.UserID, &j.TemplateID, &parentID, &statusStr,
+		&j.Prompt, &j.RepoURL, &j.AXTaskName, &j.ExitCode, &j.Error, &j.Summary,
+		&logsJSON, &filesJSON, &j.CreditsCharged, &j.DurationSec,
+		&createdStr, &startedStr, &finishedStr,
+	)
+	if err != nil {
+		return Job{}, err
+	}
+	j.Status = Status(statusStr)
+	if parentID.Valid {
+		j.ParentJobID = parentID.String
+	}
+	_ = json.Unmarshal([]byte(logsJSON), &j.Logs)
+	_ = json.Unmarshal([]byte(filesJSON), &j.Files)
+	j.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+	if startedStr.Valid && startedStr.String != "" {
+		if t, err := time.Parse(time.RFC3339Nano, startedStr.String); err == nil {
+			j.StartedAt = &t
 		}
 	}
+	if finishedStr.Valid && finishedStr.String != "" {
+		if t, err := time.Parse(time.RFC3339Nano, finishedStr.String); err == nil {
+			j.FinishedAt = &t
+		}
+	}
+	return j, nil
 }
 
 func buildPrompt(item queuedJob) string {
@@ -620,6 +653,13 @@ func buildPrompt(item queuedJob) string {
 			item.prompt,
 		)
 	}
+}
+
+func nullIfEmpty(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
 }
 
 func newJobID() string {

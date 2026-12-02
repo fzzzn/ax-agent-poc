@@ -1,16 +1,15 @@
-/* AgentForge console — vanilla JS, no build step. */
+/* AgentForge console — session cookie auth, API keys, ledger, inline editing, and AI follow-ups. */
 (() => {
   'use strict';
 
-  const DEMO_KEYS = ['af_demo_key_001', 'af_pro_key_002'];
-  const STORAGE_KEY = 'agentforge.apiKey';
   const ACTIVE = new Set(['queued', 'running']);
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
   const state = {
-    apiKey: '',
-    me: null,
+    user: null,
+    authMode: 'login',
+    providers: { emailPassword: true, github: false },
     templates: [],
     selectedTemplateId: null,
     jobs: [],
@@ -84,18 +83,20 @@
     });
   }
 
-  const previewUrl = (id) => `/jobs/${encodeURIComponent(id)}/preview/index.html?api_key=${encodeURIComponent(state.apiKey)}`;
-  const downloadUrl = (id) => `/jobs/${encodeURIComponent(id)}/download?api_key=${encodeURIComponent(state.apiKey)}`;
+  const previewUrl = (id) => `/jobs/${encodeURIComponent(id)}/preview/index.html`;
+  const downloadUrl = (id) => `/jobs/${encodeURIComponent(id)}/download`;
 
   async function api(path, options = {}) {
     const headers = new Headers(options.headers || {});
-    if (state.apiKey) headers.set('X-API-Key', state.apiKey);
     if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-    const res = await fetch(path, { ...options, headers, cache: 'no-store' });
+    const res = await fetch(path, { ...options, headers, credentials: 'same-origin', cache: 'no-store' });
     let data = null;
     const type = res.headers.get('content-type') || '';
-    try { data = type.includes('json') ? await res.json() : await res.text(); } catch (_) { /* empty body */ }
+    try { data = type.includes('json') ? await res.json() : await res.text(); } catch (_) { /* empty */ }
     if (!res.ok) {
+      if (res.status === 401 && !options.skipAuthReset && state.user) {
+        enterLoggedOut();
+      }
       const detail = data && typeof data === 'object' ? data.error || data.message : typeof data === 'string' ? data.trim() : '';
       const err = new Error(detail || `Request failed (${res.status})`);
       err.status = res.status;
@@ -123,21 +124,72 @@
     $('#credit-count').textContent = known ? String(n) : '—';
     $('#credit-label').textContent = known && n === 1 ? 'credit' : 'credits';
     $('#credit-badge').classList.toggle('is-low', known && n <= 0);
-    $('#credit-badge').setAttribute('aria-label', known ? `${n} credits remaining` : 'Credit balance unavailable');
   }
 
-  function updateKeyUI() {
-    $$('.tenant-btn').forEach((btn) => btn.setAttribute('aria-pressed', btn.dataset.key === state.apiKey ? 'true' : 'false'));
-    const input = $('#custom-key');
-    input.value = DEMO_KEYS.includes(state.apiKey) ? '' : state.apiKey;
+  function enterLoggedOut() {
+    closeStream();
+    state.user = null;
+    state.jobs = [];
+    state.jobsLoaded = false;
+    state.selectedJobId = null;
+    state.selectedJob = null;
+    clearDetail();
+    $('#user-bar').hidden = true;
+    $('#main').hidden = true;
+    $('#account-modal').hidden = true;
+    $('#auth-view').hidden = false;
   }
 
-  function readStoredKey() {
-    try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (_) { return ''; }
+  function enterLoggedIn(user) {
+    state.user = user;
+    $('#auth-view').hidden = true;
+    $('#user-bar').hidden = false;
+    $('#main').hidden = false;
+    $('#user-identity').textContent = user.email || user.name || 'Signed in';
+    setCredits(user.credits);
+    const storageLabel = user.storageBackend ? ` · storage ${user.storageBackend}` : '';
+    $('#jobs-tenant').textContent = `atespace ${user.atespace || 'default'}${storageLabel}`;
   }
 
-  function storeKey(key) {
-    try { localStorage.setItem(STORAGE_KEY, key); } catch (_) { /* private mode */ }
+  function setAuthMode(mode) {
+    state.authMode = mode;
+    const isReg = mode === 'register';
+    $('#tab-login').setAttribute('aria-selected', isReg ? 'false' : 'true');
+    $('#tab-register').setAttribute('aria-selected', isReg ? 'true' : 'false');
+    $('#auth-title').textContent = isReg ? 'Create account' : 'Sign in';
+    $('#auth-submit-label').textContent = isReg ? 'Create account' : 'Sign in';
+    $('#auth-name-wrap').hidden = !isReg;
+    $('#auth-password').setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
+    $('#auth-error').hidden = true;
+  }
+
+  async function handleAuthSubmit(event) {
+    event.preventDefault();
+    const email = $('#auth-email').value.trim();
+    const password = $('#auth-password').value;
+    const name = $('#auth-name').value.trim();
+    $('#auth-error').hidden = true;
+    const endpoint = state.authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+    const payload = state.authMode === 'register' ? { email, password, name } : { email, password };
+    $('#auth-submit').disabled = true;
+    try {
+      await api(endpoint, { method: 'POST', body: JSON.stringify(payload), skipAuthReset: true });
+      $('#auth-password').value = '';
+      await bootstrapSession();
+    } catch (err) {
+      $('#auth-error').textContent = err.message;
+      $('#auth-error').hidden = false;
+    } finally {
+      $('#auth-submit').disabled = false;
+    }
+  }
+
+  async function logout() {
+    try {
+      await api('/api/auth/logout', { method: 'POST', skipAuthReset: true });
+    } catch (_) { /* ignore */ }
+    enterLoggedOut();
+    showToast('Signed out.');
   }
 
   function currentTemplate() {
@@ -163,13 +215,33 @@
   async function loadMe() {
     try {
       const me = await api('/api/me');
-      if (!me) return;
-      state.me = me;
-      setCredits(me.credits);
-      $('#jobs-tenant').textContent = [me.tenant && `tenant ${me.tenant}`, me.atespace && `atespace ${me.atespace}`].filter(Boolean).join(' · ') || 'API key active';
+      if (!me) return null;
+      enterLoggedIn(me);
+      return me;
     } catch (err) {
-      if (err.status !== 401 && err.status !== 403) showToast(`Could not load account: ${err.message}`, 'error');
+      if (err.status === 401) {
+        enterLoggedOut();
+        return null;
+      }
+      showToast(`Could not load account: ${err.message}`, 'error');
+      return null;
     }
+  }
+
+  async function loadProviders() {
+    try {
+      const p = await api('/api/auth/providers', { skipAuthReset: true });
+      if (p) {
+        state.providers = p;
+        $('#github-oauth-wrap').hidden = !p.github;
+      }
+    } catch (_) { /* default false */ }
+  }
+
+  async function bootstrapSession() {
+    const me = await loadMe();
+    if (!me) return;
+    await Promise.allSettled([loadTemplates(), loadJobs()]);
   }
 
   async function loadTemplates() {
@@ -184,7 +256,6 @@
       updateSubmitCost();
     } catch (err) {
       $('#template-list').replaceChildren(h('p', { class: 'form-error' }, err.message));
-      showToast(`Templates unavailable: ${err.message}`, 'error');
     }
   }
 
@@ -326,8 +397,7 @@
       state.jobsLoaded = true;
       renderJobs();
     } catch (err) {
-      if (!silent) {
-        $('#jobs-tenant').textContent = 'Could not reach the API with this key.';
+      if (!silent && err.status !== 401) {
         showToast(`Could not load jobs: ${err.message}`, 'error');
       }
     } finally {
@@ -336,11 +406,7 @@
   }
 
   function renderJobs() {
-    const jobs = [...state.jobs].sort((a, b) => {
-      const ta = Date.parse(a.createdAt) || 0;
-      const tb = Date.parse(b.createdAt) || 0;
-      return tb - ta;
-    });
+    const jobs = [...state.jobs].sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
     const frag = document.createDocumentFragment();
     for (const job of jobs) frag.append(jobCard(job));
     $('#job-list').replaceChildren(frag);
@@ -415,7 +481,7 @@
       }
     } catch (err) {
       if (seq !== state.detailSeq || state.selectedJobId !== id) return;
-      if (!silent) {
+      if (!silent && err.status !== 401) {
         showDetailMessage('Could not load job', err.message);
         showToast(`Could not load job: ${err.message}`, 'error');
       }
@@ -694,7 +760,7 @@
       r.savedContent = content;
       r.editorDirty.hidden = true;
       if (r.previewFrame) {
-        r.previewFrame.src = `${previewUrl(r.id)}&_t=${Date.now()}`;
+        r.previewFrame.src = `${previewUrl(r.id)}?_t=${Date.now()}`;
       }
       showToast(`Saved ${filePath}.`, 'success');
     } catch (err) {
@@ -778,8 +844,8 @@
 
   function openStream(id) {
     closeStream();
-    if (!state.apiKey || !isActive(state.selectedJob && state.selectedJob.status)) return;
-    const es = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events?api_key=${encodeURIComponent(state.apiKey)}`);
+    if (!state.user || !isActive(state.selectedJob && state.selectedJob.status)) return;
+    const es = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`);
     state.eventSource = es;
     let failures = 0;
 
@@ -827,73 +893,122 @@
     };
   }
 
-  function setApiKey(raw, { toast = false } = {}) {
-    const key = String(raw || '').trim();
-    if (!key) {
-      showToast('Enter an API key first.', 'error');
-      return;
-    }
-    if (key === state.apiKey) {
-      updateKeyUI();
-      if (toast) showToast('That key is already active.');
-      return;
-    }
-    state.apiKey = key;
-    storeKey(key);
-    closeStream();
-    state.jobsSeq += 1;
-    state.detailSeq += 1;
-    state.me = null;
-    state.templates = [];
-    state.selectedTemplateId = null;
-    state.jobs = [];
-    state.jobsLoaded = false;
-    state.selectedJobId = null;
-    state.selectedJob = null;
-    state.submitting = false;
-    updateKeyUI();
-    clearDetail();
-    renderJobs();
-    $('#template-list').replaceChildren(h('p', { class: 'preview-hint' }, 'Loading templates…'));
-    $('#dynamic-fields').replaceChildren();
-    $('#form-error').hidden = true;
-    $('#jobs-tenant').textContent = 'Loading…';
-    updateSubmitCost();
-    setCredits(null);
-    if (toast) showToast('API key updated.', 'success');
-    loadAll();
+  function openAccountModal(tab = 'keys') {
+    $('#account-modal').hidden = false;
+    $('#new-key-reveal').hidden = true;
+    switchModalTab(tab);
   }
 
-  function loadAll() {
-    return Promise.allSettled([loadMe(), loadTemplates(), loadJobs()]);
+  function switchModalTab(tab) {
+    const isKeys = tab === 'keys';
+    $('#modal-tab-keys').setAttribute('aria-selected', isKeys ? 'true' : 'false');
+    $('#modal-tab-ledger').setAttribute('aria-selected', isKeys ? 'false' : 'true');
+    $('#modal-keys-pane').hidden = !isKeys;
+    $('#modal-ledger-pane').hidden = isKeys;
+    if (isKeys) loadKeys();
+    else loadLedger();
+  }
+
+  async function loadKeys() {
+    const box = $('#keys-list');
+    box.replaceChildren(h('p', { class: 'preview-hint' }, 'Loading keys…'));
+    try {
+      const list = await api('/api/keys');
+      box.replaceChildren();
+      if (!Array.isArray(list) || !list.length) {
+        box.append(h('p', { class: 'preview-hint' }, 'No API keys yet.'));
+        return;
+      }
+      for (const k of list) {
+        const revoked = !!k.revokedAt;
+        box.append(h('div', { class: 'key-row' },
+          h('div', { class: 'key-row-info' },
+            h('strong', { text: k.name }),
+            h('code', { text: `${k.prefix}…` }),
+            h('small', { text: revoked ? `Revoked ${fmtDate(k.revokedAt)}` : k.lastUsedAt ? `Last used ${fmtDate(k.lastUsedAt)}` : `Created ${fmtDate(k.createdAt)}` })),
+          revoked
+            ? h('span', { class: 'pill', 'data-status': 'failed', text: 'revoked' })
+            : h('button', { type: 'button', class: 'btn ghost small', on: { click: () => revokeKey(k.id) } }, 'Revoke')));
+      }
+    } catch (err) {
+      box.replaceChildren(h('p', { class: 'form-error' }, err.message));
+    }
+  }
+
+  async function createKey(event) {
+    event.preventDefault();
+    const name = $('#new-key-name').value.trim();
+    try {
+      const res = await api('/api/keys', { method: 'POST', body: JSON.stringify({ name }) });
+      $('#new-key-name').value = '';
+      if (res && res.key) {
+        $('#new-key-value').textContent = res.key;
+        $('#new-key-reveal').hidden = false;
+      }
+      loadKeys();
+    } catch (err) {
+      showToast(`Create key failed: ${err.message}`, 'error');
+    }
+  }
+
+  async function revokeKey(id) {
+    try {
+      await api(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      showToast('API key revoked.');
+      loadKeys();
+    } catch (err) {
+      showToast(`Revoke failed: ${err.message}`, 'error');
+    }
+  }
+
+  async function loadLedger() {
+    const box = $('#ledger-list');
+    box.replaceChildren(h('p', { class: 'preview-hint' }, 'Loading ledger…'));
+    try {
+      const list = await api('/api/ledger');
+      box.replaceChildren();
+      if (!Array.isArray(list) || !list.length) {
+        box.append(h('p', { class: 'preview-hint' }, 'No transactions yet.'));
+        return;
+      }
+      for (const e of list) {
+        const sign = e.delta > 0 ? `+${e.delta}` : String(e.delta);
+        box.append(h('div', { class: 'ledger-row' },
+          h('span', { class: `ledger-delta ${e.delta > 0 ? 'pos' : 'neg'}`, text: sign }),
+          h('div', { class: 'ledger-meta' },
+            h('strong', { text: e.reason }),
+            h('small', { text: [e.jobId, fmtDate(e.createdAt)].filter(Boolean).join(' · ') })),
+          h('span', { class: 'ledger-bal', text: `${e.balanceAfter} cr` })));
+      }
+    } catch (err) {
+      box.replaceChildren(h('p', { class: 'form-error' }, err.message));
+    }
   }
 
   function pollActive() {
-    if (document.hidden || !state.apiKey) return;
+    if (document.hidden || !state.user) return;
     if (state.jobs.some((j) => isActive(j.status))) loadJobs({ silent: true });
     if (state.selectedJobId && isActive(state.selectedJob && state.selectedJob.status)) {
       loadJobDetail(state.selectedJobId, { silent: true });
     }
   }
 
-  function init() {
-    state.apiKey = readStoredKey() || DEMO_KEYS[0];
-    updateKeyUI();
-    bindEvents();
-    updateSubmitCost();
-    setCredits(null);
-    $('#template-list').replaceChildren(h('p', { class: 'preview-hint' }, 'Loading templates…'));
-    loadAll();
-    setInterval(pollActive, 15000);
-  }
-
   function bindEvents() {
-    $('#job-form').addEventListener('submit', submitJob);
-    $('#key-form').addEventListener('submit', (event) => {
-      event.preventDefault();
-      setApiKey($('#custom-key').value, { toast: true });
+    $('#tab-login').addEventListener('click', () => setAuthMode('login'));
+    $('#tab-register').addEventListener('click', () => setAuthMode('register'));
+    $('#auth-form').addEventListener('submit', handleAuthSubmit);
+    $('#logout-btn').addEventListener('click', logout);
+    $('#keys-btn').addEventListener('click', () => openAccountModal('keys'));
+    $('#credit-badge').addEventListener('click', () => openAccountModal('ledger'));
+    $('#modal-close').addEventListener('click', () => { $('#account-modal').hidden = true; });
+    $('#modal-tab-keys').addEventListener('click', () => switchModalTab('keys'));
+    $('#modal-tab-ledger').addEventListener('click', () => switchModalTab('ledger'));
+    $('#new-key-form').addEventListener('submit', createKey);
+    $('#account-modal').addEventListener('click', (e) => {
+      if (e.target === $('#account-modal')) $('#account-modal').hidden = true;
     });
-    $$('.tenant-btn').forEach((btn) => btn.addEventListener('click', () => setApiKey(btn.dataset.key)));
+
+    $('#job-form').addEventListener('submit', submitJob);
     $('#refresh-btn').addEventListener('click', () => {
       const btn = $('#refresh-btn');
       btn.classList.add('is-spinning');
@@ -901,6 +1016,19 @@
         setTimeout(() => btn.classList.remove('is-spinning'), 350);
       });
     });
+  }
+
+  function init() {
+    bindEvents();
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('auth_error')) {
+      $('#auth-error').textContent = `OAuth error: ${params.get('auth_error')}`;
+      $('#auth-error').hidden = false;
+      history.replaceState({}, '', '/');
+    }
+    loadProviders();
+    bootstrapSession();
+    setInterval(pollActive, 15000);
   }
 
   init();

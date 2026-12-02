@@ -23,28 +23,63 @@
       </span>
     </div>
 
-    <div class="tenant-switcher" role="group" aria-label="Tenant API key">
-      <button type="button" class="tenant-btn" data-key="af_demo_key_001">
-        Demo <code>af_demo_key_001</code>
+    <div id="user-bar" class="user-bar" hidden>
+      <span class="user-pill" id="user-identity">—</span>
+      <button type="button" class="credit-badge" id="credit-badge" title="View credit ledger & API keys">
+        <span class="credit-pulse" aria-hidden="true"></span>
+        <strong id="credit-count">—</strong>
+        <span id="credit-label">credits</span>
       </button>
-      <button type="button" class="tenant-btn" data-key="af_pro_key_002">
-        Acme <code>af_pro_key_002</code>
-      </button>
-      <form class="custom-key" id="key-form" autocomplete="off">
-        <label class="sr-only" for="custom-key">Custom API key</label>
-        <input id="custom-key" name="apiKey" type="text" placeholder="Custom API key" spellcheck="false" autocapitalize="off">
-        <button type="submit" class="btn ghost small">Use</button>
-      </form>
-    </div>
-
-    <div class="credit-badge" id="credit-badge" title="Live credit balance">
-      <span class="credit-pulse" aria-hidden="true"></span>
-      <strong id="credit-count">—</strong>
-      <span id="credit-label">credits</span>
+      <button type="button" class="btn ghost small" id="keys-btn">API Keys</button>
+      <button type="button" class="btn ghost small" id="logout-btn">Sign out</button>
     </div>
   </header>
 
-  <main id="main" class="layout">
+  <section id="auth-view" class="auth-shell" hidden aria-labelledby="auth-title">
+    <div class="panel auth-card">
+      <div class="panel-head">
+        <h2 id="auth-title">Sign in</h2>
+        <span class="eyebrow">Account</span>
+      </div>
+      <p class="panel-sub" id="auth-sub">Sign in to launch sandboxes, edit outputs, and manage API keys.</p>
+
+      <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+        <button type="button" class="auth-tab" id="tab-login" role="tab" aria-selected="true">Sign in</button>
+        <button type="button" class="auth-tab" id="tab-register" role="tab" aria-selected="false">Create account</button>
+      </div>
+
+      <form id="auth-form" class="fields" novalidate>
+        <div class="field" id="auth-name-wrap" hidden>
+          <label for="auth-name">Name</label>
+          <input id="auth-name" name="name" type="text" autocomplete="name" placeholder="Jane Doe">
+        </div>
+        <div class="field">
+          <label for="auth-email">Email <span class="req">required</span></label>
+          <input id="auth-email" name="email" type="email" autocomplete="email" required placeholder="you@example.com">
+        </div>
+        <div class="field">
+          <label for="auth-password">Password <span class="req">required</span></label>
+          <input id="auth-password" name="password" type="password" autocomplete="current-password" required placeholder="At least 8 characters">
+        </div>
+        <p id="auth-error" class="form-error" role="alert" hidden></p>
+        <button type="submit" id="auth-submit" class="btn primary submit-btn">
+          <span id="auth-submit-label">Sign in</span>
+        </button>
+      </form>
+
+      <div id="github-oauth-wrap" class="oauth-wrap" hidden>
+        <div class="oauth-divider"><span>or</span></div>
+        <a href="/api/auth/github/start" class="btn ghost oauth-btn">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5A11.5 11.5 0 0 0 .5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.17c-3.2.69-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5Z"/>
+          </svg>
+          Continue with GitHub
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <main id="main" class="layout" hidden>
     <section class="panel composer" aria-labelledby="composer-title">
       <div class="panel-head">
         <h2 id="composer-title">New job</h2>
@@ -97,23 +132,36 @@
     </div>
   </main>
 
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="account-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="panel modal-card">
+      <div class="modal-head">
+        <h2 id="modal-title">Account</h2>
+        <button type="button" class="btn ghost small" id="modal-close">Close</button>
+      </div>
+      <div class="auth-tabs" role="tablist">
+        <button type="button" class="auth-tab" id="modal-tab-keys" role="tab" aria-selected="true">API Keys</button>
+        <button type="button" class="auth-tab" id="modal-tab-ledger" role="tab" aria-selected="false">Credit Ledger</button>
+      </div>
 
-  <template id="tpl-job-card">
-    <li>
-      <button type="button" class="job-card">
-        <span class="job-card-top">
-          <span class="job-id"></span>
-          <span class="pill"></span>
-        </span>
-        <span class="job-prompt"></span>
-        <span class="job-meta">
-          <span class="job-template"></span>
-          <span class="job-duration"></span>
-        </span>
-      </button>
-    </li>
-  </template>
+      <div id="modal-keys-pane" class="modal-pane">
+        <form id="new-key-form" class="key-create-form">
+          <input id="new-key-name" type="text" placeholder="Key name (e.g. CI deploy)" maxlength="80">
+          <button type="submit" class="btn primary small">Create key</button>
+        </form>
+        <div id="new-key-reveal" class="key-reveal" hidden>
+          <p><strong>Copy your new API key now</strong> — it will not be shown again:</p>
+          <code id="new-key-value"></code>
+        </div>
+        <div id="keys-list" class="keys-list"></div>
+      </div>
+
+      <div id="modal-ledger-pane" class="modal-pane" hidden>
+        <div id="ledger-list" class="ledger-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="/static/app.js" defer></script>
 </body>

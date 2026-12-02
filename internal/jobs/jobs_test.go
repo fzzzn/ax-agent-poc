@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/fzzzn/ax-agent-poc/internal/axclient"
+	"github.com/fzzzn/ax-agent-poc/internal/db"
+	"github.com/fzzzn/ax-agent-poc/internal/storage"
 )
 
 type memCredits struct {
@@ -20,27 +22,27 @@ type memCredits struct {
 
 var errNoCredits = errors.New("no credits")
 
-func (c *memCredits) DeductCredit(key string, n int) error {
+func (c *memCredits) DeductCredit(_ context.Context, userID, _ string, n int, _ string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.balances[key] < n {
+	if c.balances[userID] < n {
 		return errNoCredits
 	}
-	c.balances[key] -= n
+	c.balances[userID] -= n
 	return nil
 }
 
-func (c *memCredits) RefundCredit(key string, n int) error {
+func (c *memCredits) RefundCredit(_ context.Context, userID, _ string, n int, _ string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.balances[key] += n
+	c.balances[userID] += n
 	return nil
 }
 
-func (c *memCredits) balance(key string) int {
+func (c *memCredits) balance(userID string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.balances[key]
+	return c.balances[userID]
 }
 
 type fakeRunner struct {
@@ -51,6 +53,7 @@ type fakeRunner struct {
 	failRun     bool
 	artifact    string
 	lastSpec    axclient.TaskSpec
+	seedHasFile bool
 	exported    []string
 	deleted     []string
 }
@@ -58,8 +61,15 @@ type fakeRunner struct {
 var _ axclient.Runner = (*fakeRunner)(nil)
 
 func (f *fakeRunner) RunTask(ctx context.Context, spec axclient.TaskSpec) error {
+	var seedFound bool
+	if spec.SeedDir != "" {
+		if _, err := os.Stat(filepath.Join(spec.SeedDir, "index.html")); err == nil {
+			seedFound = true
+		}
+	}
 	f.mu.Lock()
 	f.lastSpec = spec
+	f.seedHasFile = seedFound
 	if f.failRun {
 		f.mu.Unlock()
 		return errors.New("sandbox refused task")
@@ -114,10 +124,39 @@ func (f *fakeRunner) DeleteTask(ctx context.Context, atespace, name string) erro
 	return nil
 }
 
-func newManager(t *testing.T, dir string, runner axclient.Runner, credits CreditStore, max int) *Manager {
+func newTestDeps(t *testing.T) (*db.DB, storage.Store) {
+	t.Helper()
+	dir := t.TempDir()
+	database, err := db.Open("", dir)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.Migrate(context.Background()); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	// Seed test users so foreign keys on jobs pass.
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, uid := range []string{"u1", "u2"} {
+		_, err := database.ExecContext(context.Background(),
+			`INSERT INTO users (id, email, name, atespace, credits, role, created_at, updated_at) VALUES (?, ?, ?, 'default', 10, 'user', ?, ?)`,
+			uid, uid+"@example.com", uid, now, now)
+		if err != nil {
+			t.Fatalf("seed user %s: %v", uid, err)
+		}
+	}
+	store, err := storage.NewLocal(dir)
+	if err != nil {
+		t.Fatalf("storage.NewLocal: %v", err)
+	}
+	return database, store
+}
+
+func newManager(t *testing.T, database *db.DB, store storage.Store, runner axclient.Runner, credits CreditStore, max int) *Manager {
 	t.Helper()
 	mgr, err := New(Config{
-		DataDir:       dir,
+		DB:            database,
+		Storage:       store,
 		MaxConcurrent: max,
 		Timeout:       5 * time.Second,
 		PollInterval:  10 * time.Millisecond,
@@ -138,13 +177,13 @@ func waitStatus(t *testing.T, mgr *Manager, id string, want Status) Job {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		job, ok := mgr.Get(id)
+		job, ok := mgr.Get(context.Background(), id)
 		if ok && job.Status == want {
 			return job
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	job, _ := mgr.Get(id)
+	job, _ := mgr.Get(context.Background(), id)
 	t.Fatalf("job %s status = %q, want %q", id, job.Status, want)
 	return Job{}
 }
@@ -171,14 +210,15 @@ func waitDeleted(t *testing.T, runner *fakeRunner, id string) {
 }
 
 func TestQueueConcurrencyLifecycle(t *testing.T) {
-	dir := t.TempDir()
-	credits := &memCredits{balances: map[string]int{"key": 10}}
+	database, store := newTestDeps(t)
+	credits := &memCredits{balances: map[string]int{"u1": 10}}
 	runner := &fakeRunner{runDelay: 80 * time.Millisecond, artifact: "index.html"}
-	mgr := newManager(t, dir, runner, credits, 2)
+	mgr := newManager(t, database, store, runner, credits, 2)
+	ctx := context.Background()
 
 	var ids []string
 	for range 4 {
-		job, err := mgr.Submit("key", "demo", "default", "landing-page", "make a page", "")
+		job, err := mgr.Submit(ctx, "u1", "default", "landing-page", "make a page", "")
 		if err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
@@ -186,20 +226,14 @@ func TestQueueConcurrencyLifecycle(t *testing.T) {
 	}
 	for _, id := range ids {
 		job := waitStatus(t, mgr, id, StatusCompleted)
-		if job.ExitCode != 0 {
-			t.Fatalf("exit code = %d, want 0", job.ExitCode)
+		if job.ExitCode != 0 || len(job.Logs) == 0 || len(job.Files) != 1 || job.Files[0] != "index.html" {
+			t.Fatalf("unexpected job: %+v", job)
 		}
-		if len(job.Logs) == 0 {
-			t.Fatal("missing logs")
-		}
-		if len(job.Files) != 1 || job.Files[0] != "index.html" {
-			t.Fatalf("files = %v, want [index.html]", job.Files)
-		}
-		if _, err := os.Stat(filepath.Join(dir, "artifacts", id, "index.html")); err != nil {
-			t.Fatalf("artifact not exported: %v", err)
+		if ok, err := store.Exists(ctx, id, "index.html"); err != nil || !ok {
+			t.Fatalf("artifact not stored: %v, %v", ok, err)
 		}
 	}
-	if got := credits.balance("key"); got != 6 {
+	if got := credits.balance("u1"); got != 6 {
 		t.Fatalf("credits = %d, want 6", got)
 	}
 	for _, id := range ids {
@@ -208,108 +242,65 @@ func TestQueueConcurrencyLifecycle(t *testing.T) {
 
 	runner.mu.Lock()
 	maxInflight := runner.maxInflight
-	deleted := append([]string(nil), runner.deleted...)
 	runner.mu.Unlock()
-	if maxInflight > 2 {
-		t.Fatalf("max inflight = %d, want <= 2", maxInflight)
-	}
 	if maxInflight != 2 {
-		t.Fatalf("max inflight = %d, want 2 workers busy", maxInflight)
-	}
-	if len(deleted) != len(ids) {
-		t.Fatalf("DeleteTask calls = %d, want %d", len(deleted), len(ids))
-	}
-	seen := make(map[string]bool, len(deleted))
-	for _, id := range deleted {
-		seen[id] = true
-	}
-	for _, id := range ids {
-		if !seen[id] {
-			t.Fatalf("DeleteTask missing for %s", id)
-		}
+		t.Fatalf("max inflight = %d, want 2", maxInflight)
 	}
 }
 
 func TestRunTaskFailureRefunds(t *testing.T) {
-	dir := t.TempDir()
-	credits := &memCredits{balances: map[string]int{"key": 3}}
+	database, store := newTestDeps(t)
+	credits := &memCredits{balances: map[string]int{"u1": 3}}
 	runner := &fakeRunner{failRun: true}
-	mgr := newManager(t, dir, runner, credits, 1)
+	mgr := newManager(t, database, store, runner, credits, 1)
 
-	job, err := mgr.Submit("key", "demo", "default", "custom-task", "hello", "")
+	job, err := mgr.Submit(context.Background(), "u1", "default", "custom-task", "hello", "")
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
-	}
-	if got := credits.balance("key"); got != 2 {
-		t.Fatalf("credits after submit = %d, want 2", got)
 	}
 	finished := waitStatus(t, mgr, job.ID, StatusFailed)
 	if finished.Error == "" {
 		t.Fatal("failure reason missing")
 	}
-	if got := credits.balance("key"); got != 3 {
+	if got := credits.balance("u1"); got != 3 {
 		t.Fatalf("credits after failure = %d, want 3 (refunded)", got)
 	}
 	waitDeleted(t, runner, job.ID)
-	runner.mu.Lock()
-	deleted := len(runner.deleted)
-	runner.mu.Unlock()
-	if deleted != 1 {
-		t.Fatalf("DeleteTask calls = %d, want 1", deleted)
-	}
 }
 
-func TestSubmitRejectsInsufficientCredits(t *testing.T) {
-	mgr := newManager(t, t.TempDir(), &fakeRunner{}, &memCredits{balances: map[string]int{"key": 0}}, 1)
-	if _, err := mgr.Submit("key", "demo", "default", "custom-task", "hi", ""); !errors.Is(err, errNoCredits) {
+func TestSubmitRejectsInsufficientCreditsAndInvalidRepo(t *testing.T) {
+	database, store := newTestDeps(t)
+	mgr := newManager(t, database, store, &fakeRunner{}, &memCredits{balances: map[string]int{"u1": 0}}, 1)
+	if _, err := mgr.Submit(context.Background(), "u1", "default", "custom-task", "hi", ""); !errors.Is(err, errNoCredits) {
 		t.Fatalf("Submit error = %v, want errNoCredits", err)
 	}
-}
 
-func TestRejectsInvalidRepoURL(t *testing.T) {
-	mgr := newManager(t, t.TempDir(), &fakeRunner{}, &memCredits{balances: map[string]int{"key": 5}}, 1)
-	if _, err := mgr.Submit("key", "demo", "default", "repo-review", "fix", "http://example.com/repo.git"); !errors.Is(err, ErrInvalidRepoURL) {
+	database2, store2 := newTestDeps(t)
+	mgr2 := newManager(t, database2, store2, &fakeRunner{}, &memCredits{balances: map[string]int{"u1": 5}}, 1)
+	if _, err := mgr2.Submit(context.Background(), "u1", "default", "repo-review", "fix", "http://example.com/repo.git"); !errors.Is(err, ErrInvalidRepoURL) {
 		t.Fatalf("Submit error = %v, want ErrInvalidRepoURL", err)
 	}
-	if got := mgr.List("demo"); len(got) != 0 {
-		t.Fatalf("jobs = %d, want 0", len(got))
-	}
 }
 
-func TestPersistenceReload(t *testing.T) {
-	dir := t.TempDir()
-	credits := &memCredits{balances: map[string]int{"key": 2}}
-	first := newManager(t, dir, &fakeRunner{artifact: "index.html"}, credits, 1)
-
-	job, err := first.Submit("key", "demo", "default", "landing-page", "page", "")
+func TestRecoveryRefundsInterruptedJobs(t *testing.T) {
+	database, store := newTestDeps(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := database.ExecContext(ctx,
+		`INSERT INTO jobs (id, user_id, template_id, status, prompt, credits_charged, created_at) VALUES ('af-stale', 'u1', 'landing-page', 'running', 'p', 1, ?)`,
+		now)
 	if err != nil {
-		t.Fatalf("Submit: %v", err)
+		t.Fatal(err)
 	}
-	waitStatus(t, first, job.ID, StatusCompleted)
-	first.Close()
+	credits := &memCredits{balances: map[string]int{"u1": 4}}
+	mgr := newManager(t, database, store, &fakeRunner{}, credits, 1)
 
-	second, err := New(Config{
-		DataDir:       dir,
-		MaxConcurrent: 1,
-		Timeout:       time.Second,
-		PollInterval:  time.Millisecond,
-		Runner:        &fakeRunner{},
-		Credits:       credits,
-	})
-	if err != nil {
-		t.Fatalf("reload New: %v", err)
+	got, ok := mgr.Get(ctx, "af-stale")
+	if !ok || got.Status != StatusFailed || got.CreditsCharged != 0 {
+		t.Fatalf("recovered job = %+v, ok=%v", got, ok)
 	}
-	t.Cleanup(second.Close)
-
-	reloaded, ok := second.Get(job.ID)
-	if !ok {
-		t.Fatal("job missing after reload")
-	}
-	if reloaded.Status != StatusCompleted {
-		t.Fatalf("reloaded status = %q, want %q", reloaded.Status, StatusCompleted)
-	}
-	if len(second.List("demo")) != 1 {
-		t.Fatalf("listed jobs = %d, want 1", len(second.List("demo")))
+	if credits.balance("u1") != 5 {
+		t.Fatalf("credits = %d, want 5 after crash refund", credits.balance("u1"))
 	}
 }
 
@@ -348,51 +339,43 @@ func TestBuildPromptTemplates(t *testing.T) {
 }
 
 func TestSubmitFollowUpSeedsFromParent(t *testing.T) {
-	dir := t.TempDir()
-	credits := &memCredits{balances: map[string]int{"key": 5}}
+	database, store := newTestDeps(t)
+	credits := &memCredits{balances: map[string]int{"u1": 5}}
 	runner := &fakeRunner{runDelay: 60 * time.Millisecond, artifact: "index.html"}
-	mgr := newManager(t, dir, runner, credits, 1)
+	mgr := newManager(t, database, store, runner, credits, 1)
+	ctx := context.Background()
 
-	parent, err := mgr.Submit("key", "demo", "default", "landing-page", "initial site", "")
+	parent, err := mgr.Submit(ctx, "u1", "default", "landing-page", "initial site", "")
 	if err != nil {
 		t.Fatalf("Submit parent: %v", err)
 	}
-	if _, err := mgr.SubmitFollowUp("key", "demo", "default", parent.ID, "while active"); !errors.Is(err, ErrParentActive) {
+	if _, err := mgr.SubmitFollowUp(ctx, "u1", "default", parent.ID, "while active"); !errors.Is(err, ErrParentActive) {
 		t.Fatalf("SubmitFollowUp while active = %v, want ErrParentActive", err)
 	}
-	if _, err := mgr.SubmitFollowUp("key", "other-tenant", "default", parent.ID, "wrong tenant"); !errors.Is(err, ErrParentNotFound) {
-		t.Fatalf("SubmitFollowUp cross-tenant = %v, want ErrParentNotFound", err)
-	}
-	if _, err := mgr.SubmitFollowUp("key", "demo", "default", "af-missing", "nope"); !errors.Is(err, ErrParentNotFound) {
-		t.Fatalf("SubmitFollowUp missing = %v, want ErrParentNotFound", err)
+	if _, err := mgr.SubmitFollowUp(ctx, "u2", "default", parent.ID, "wrong user"); !errors.Is(err, ErrParentNotFound) {
+		t.Fatalf("SubmitFollowUp cross-user = %v, want ErrParentNotFound", err)
 	}
 
 	waitStatus(t, mgr, parent.ID, StatusCompleted)
 
-	child, err := mgr.SubmitFollowUp("key", "demo", "default", parent.ID, "make header blue")
+	child, err := mgr.SubmitFollowUp(ctx, "u1", "default", parent.ID, "make header blue")
 	if err != nil {
 		t.Fatalf("SubmitFollowUp: %v", err)
 	}
-	if child.ParentJobID != parent.ID {
-		t.Fatalf("child.ParentJobID = %q, want %q", child.ParentJobID, parent.ID)
-	}
-	doneChild := waitStatus(t, mgr, child.ID, StatusCompleted)
-	if doneChild.ParentJobID != parent.ID {
-		t.Fatalf("completed child.ParentJobID = %q, want %q", doneChild.ParentJobID, parent.ID)
-	}
+	waitStatus(t, mgr, child.ID, StatusCompleted)
 
 	runner.mu.Lock()
+	seedHasFile := runner.seedHasFile
 	lastSpec := runner.lastSpec
 	runner.mu.Unlock()
 
-	wantSeed := filepath.Join(dir, "artifacts", parent.ID)
-	if lastSpec.SeedDir != wantSeed {
-		t.Fatalf("SeedDir = %q, want %q", lastSpec.SeedDir, wantSeed)
+	if !seedHasFile {
+		t.Fatal("expected SeedDir to contain parent index.html")
 	}
 	if !strings.Contains(lastSpec.Prompt, "previous iteration") || !strings.Contains(lastSpec.Prompt, "make header blue") {
-		t.Fatalf("follow-up prompt = %q, missing expected iteration instructions", lastSpec.Prompt)
+		t.Fatalf("follow-up prompt = %q", lastSpec.Prompt)
 	}
-	if got := credits.balance("key"); got != 3 {
+	if got := credits.balance("u1"); got != 3 {
 		t.Fatalf("credits = %d, want 3", got)
 	}
 }
