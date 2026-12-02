@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -307,5 +308,39 @@ func TestPersistenceReload(t *testing.T) {
 	}
 	if len(second.List("demo")) != 1 {
 		t.Fatalf("listed jobs = %d, want 1", len(second.List("demo")))
+	}
+}
+
+func TestBuildPromptTemplates(t *testing.T) {
+	cases := []struct {
+		name string
+		item queuedJob
+		want []string
+	}{
+		{
+			name: "landing-page",
+			item: queuedJob{templateID: "landing-page", prompt: "coffee shop site"},
+			want: []string{"/workspace/index.html", "coffee shop site"},
+		},
+		{
+			name: "repo-review",
+			item: queuedJob{templateID: "repo-review", repoURL: "https://github.com/org/repo.git", prompt: "fix bug"},
+			want: []string{"https://github.com/org/repo.git", "/workspace/repo", "/workspace/changes.patch", "fix bug"},
+		},
+		{
+			name: "custom-task",
+			item: queuedJob{templateID: "custom-task", prompt: "write script"},
+			want: []string{"/workspace", "write script"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildPrompt(tc.item)
+			for _, sub := range tc.want {
+				if !strings.Contains(got, sub) {
+					t.Fatalf("buildPrompt(%q) = %q, missing %q", tc.name, got, sub)
+				}
+			}
+		})
 	}
 }

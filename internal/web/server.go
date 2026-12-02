@@ -257,14 +257,16 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, tenant a
 	}
 	root := filepath.Join(s.dataDir, "artifacts", job.ID)
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
-		writeError(w, http.StatusNotFound, "no artifacts")
+		writeError(w, http.StatusNotFound, "no exported files for this job")
 		return
 	}
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", job.ID+".tar.gz"))
 
-	gz := gzip.NewWriter(w)
-	tw := tar.NewWriter(gz)
+	type archiveEntry struct {
+		path string
+		info fs.FileInfo
+		rel  string
+	}
+	var entries []archiveEntry
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -279,30 +281,55 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, tenant a
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		hdr, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
 		}
-		hdr.Name = filepath.ToSlash(rel)
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		f, err := os.Open(p)
+		entries = append(entries, archiveEntry{
+			path: p,
+			info: info,
+			rel:  filepath.ToSlash(rel),
+		})
+		return nil
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read artifacts")
+		return
+	}
+	if len(entries) == 0 {
+		writeError(w, http.StatusNotFound, "no exported files for this job")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", job.ID+".tar.gz"))
+
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	for _, entry := range entries {
+		hdr, err := tar.FileInfoHeader(entry.info, "")
 		if err != nil {
-			return err
+			fmt.Fprintf(os.Stderr, "web: archive header %s: %v\n", job.ID, err)
+			break
+		}
+		hdr.Name = entry.rel
+		if err := tw.WriteHeader(hdr); err != nil {
+			fmt.Fprintf(os.Stderr, "web: archive write header %s: %v\n", job.ID, err)
+			break
+		}
+		f, err := os.Open(entry.path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "web: archive open %s: %v\n", job.ID, err)
+			break
 		}
 		_, copyErr := io.Copy(tw, f)
 		if closeErr := f.Close(); copyErr == nil {
 			copyErr = closeErr
 		}
-		return copyErr
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "web: archive job %s: %v\n", job.ID, err)
+		if copyErr != nil {
+			fmt.Fprintf(os.Stderr, "web: archive copy %s: %v\n", job.ID, copyErr)
+			break
+		}
 	}
 	_ = tw.Close()
 	_ = gz.Close()

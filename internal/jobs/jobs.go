@@ -537,10 +537,25 @@ func (m *Manager) dropOrderLocked(id string) {
 }
 
 func buildPrompt(item queuedJob) string {
-	if item.repoURL != "" {
-		return fmt.Sprintf("Repository: %s\n\n%s", item.repoURL, item.prompt)
+	switch item.templateID {
+	case "landing-page":
+		return fmt.Sprintf(
+			"Build a responsive single-file HTML/CSS landing page and save it to /workspace/index.html. "+
+				"Do not write deliverables outside /workspace.\n\nRequest:\n%s",
+			item.prompt,
+		)
+	case "repo-review":
+		return fmt.Sprintf(
+			"Clone %s into /workspace/repo, complete the task there, and save a unified git diff patch to /workspace/changes.patch "+
+				"(and/or review notes to /workspace/review.md). Do not write deliverables outside /workspace.\n\nTask:\n%s",
+			item.repoURL, item.prompt,
+		)
+	default:
+		return fmt.Sprintf(
+			"Complete the task inside /workspace and save any output files in /workspace (not /tmp).\n\nTask:\n%s",
+			item.prompt,
+		)
 	}
-	return item.prompt
 }
 
 func newJobID() string {

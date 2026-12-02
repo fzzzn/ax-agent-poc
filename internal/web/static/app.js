@@ -558,6 +558,7 @@
 
     r.openLink.hidden = !hasIndex(files);
     r.openLink.href = previewUrl(job.id);
+    r.downloadLink.hidden = files.length === 0;
     r.downloadLink.href = downloadUrl(job.id);
     syncPreview(r, job);
   }

@@ -39,7 +39,7 @@ type Runner interface {
 }
 
 // ompScript runs the agent, tees its log, and records the exit code for polling.
-const ompScript = `mkdir -p /workspace/.ax; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
+const ompScript = `mkdir -p /workspace/.ax; cd /workspace; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
 
 // CLIRunner talks to the sandbox fleet through the ax binary.
 type CLIRunner struct {
