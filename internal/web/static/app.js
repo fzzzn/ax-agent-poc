@@ -753,7 +753,7 @@
         r.previewFrame = h('iframe', {
           src: previewUrl(job.id),
           title: `Live preview of ${job.id}`,
-          sandbox: '',
+          sandbox: 'allow-scripts',
           loading: 'lazy',
         });
         r.previewMount.replaceChildren(h('div', { class: 'preview-grid' },

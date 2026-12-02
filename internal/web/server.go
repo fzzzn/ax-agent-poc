@@ -262,7 +262,8 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, tenant au
 		return
 	}
 	defer f.Close()
-	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }

@@ -195,6 +195,12 @@ func TestGetAndPutArtifactFile(t *testing.T) {
 	if prevRec.Code != http.StatusOK || prevRec.Body.String() != "<h1>edited</h1>" {
 		t.Fatalf("preview = %d %q, want 200 <h1>edited</h1>", prevRec.Code, prevRec.Body.String())
 	}
+	if csp := prevRec.Header().Get("Content-Security-Policy"); csp != "sandbox allow-scripts" {
+		t.Fatalf("preview CSP = %q, want sandbox allow-scripts", csp)
+	}
+	if cc := prevRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("preview Cache-Control = %q, want no-store", cc)
+	}
 
 	// Download serves updated content inside tar.gz.
 	dlReq := httptest.NewRequest(http.MethodGet, "/jobs/"+jobID+"/download", nil)
