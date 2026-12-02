@@ -364,6 +364,7 @@
         h('span', { class: 'job-prompt', text: snippet(job.prompt) || '(no prompt)' }),
         h('span', { class: 'job-meta' },
           h('span', { class: 'job-template', text: job.templateId || '—' }),
+          job.parentJobId ? h('span', { class: 'job-lineage', text: '↳ edit' }) : null,
           h('span', { class: 'job-duration', text: durationOf(job) }))
       ));
   }
@@ -452,6 +453,18 @@
     const log = h('pre', { class: 'log', role: 'log', 'aria-live': 'off', tabindex: '0' });
     const filesBox = h('div', { class: 'files' });
     const filesHint = h('p', { class: 'preview-hint' }, 'No exported files yet.');
+    const editorPath = h('span', { class: 'file-editor-path' });
+    const editorDirty = h('span', { class: 'file-editor-dirty', hidden: true }, 'unsaved');
+    const editorSave = h('button', { type: 'button', class: 'btn primary small' }, 'Save');
+    const editorClose = h('button', { type: 'button', class: 'btn ghost small' }, 'Close');
+    const editorArea = h('textarea', { class: 'file-editor-input', spellcheck: 'false', 'aria-label': 'File content' });
+    const editorWrap = h('div', { class: 'file-editor', hidden: true },
+      h('div', { class: 'file-editor-bar' },
+        editorPath,
+        editorDirty,
+        h('div', { class: 'file-editor-actions' }, editorSave, editorClose)),
+      editorArea);
+
     const summaryEl = h('div', { class: 'summary-block' });
     const summaryWrap = h('section', {},
       h('div', { class: 'section-label' }, h('h3', {}, 'Summary')),
@@ -465,6 +478,30 @@
       previewMount);
     previewSection.hidden = true;
 
+    const iterateInput = h('textarea', {
+      class: 'iterate-input',
+      placeholder: 'Describe changes to make to these files (e.g. change color palette, add a section, fix layout)…',
+      spellcheck: 'true',
+      'aria-label': 'Follow-up instructions',
+    });
+    const iterateError = h('p', { class: 'form-error', hidden: true });
+    const iterateCost = h('span', { class: 'cost', text: '1 credit' });
+    const iterateBtn = h('button', { type: 'submit', class: 'btn primary iterate-btn' },
+      h('span', {}, 'Iterate'),
+      iterateCost);
+    const iterateForm = h('form', { class: 'iterate-form' }, iterateInput, iterateError, iterateBtn);
+    const iterateSection = h('section', { class: 'iterate-section', hidden: true },
+      h('div', { class: 'section-label' },
+        h('h3', {}, 'Iterate with agent'),
+        h('span', { class: 'aside' }, 'edits current files · 1 credit')),
+      iterateForm);
+
+    const parentBtn = h('button', {
+      type: 'button', class: 'inline-link',
+      on: { click: () => { if (job.parentJobId) selectJob(job.parentJobId); } },
+    }, job.parentJobId || '');
+    const parentWrap = h('span', { hidden: !job.parentJobId }, h('span', { class: 'k' }, 'based on '), parentBtn);
+
     const head = h('div', { class: 'detail-head' },
       h('div', {},
         h('div', { class: 'detail-title' },
@@ -472,6 +509,7 @@
           status),
         h('div', { class: 'detail-sub' },
           h('span', {}, h('span', { class: 'k' }, 'template '), h('code', { text: job.templateId || '—' })),
+          parentWrap,
           h('span', {}, h('span', { class: 'k' }, 'started '), started),
           h('span', {}, h('span', { class: 'k' }, 'duration '), duration))),
       h('div', { class: 'detail-actions' }, openLink, downloadLink));
@@ -498,16 +536,39 @@
               live),
             log)),
         h('section', {},
-          h('div', { class: 'section-label' }, h('h3', {}, 'Exported files')),
+          h('div', { class: 'section-label' },
+            h('h3', {}, 'Exported files'),
+            h('span', { class: 'aside' }, 'click a file to edit')),
           filesBox,
-          filesHint),
-        previewSection));
+          filesHint,
+          editorWrap),
+        previewSection,
+        iterateSection));
 
-    return {
+    const refs = {
       id: job.id, root, status, started, duration, openLink, downloadLink, errorSlot,
       task, credits, created, finished, live, lineCount, log, filesBox, filesHint, filesKey: null,
+      editorWrap, editorPath, editorDirty, editorSave, editorClose, editorArea,
+      openFile: null, savedContent: '', savingFile: false,
       summaryWrap, summaryEl, previewSection, previewMount, previewFrame: null,
+      iterateSection, iterateInput, iterateError, iterateCost, iterateBtn, iterating: false,
     };
+
+    editorArea.addEventListener('input', () => {
+      if (!detailRefs || detailRefs !== refs) return;
+      refs.editorDirty.hidden = editorArea.value === refs.savedContent;
+    });
+    editorClose.addEventListener('click', () => {
+      if (!detailRefs || detailRefs !== refs) return;
+      closeFileEditor(refs);
+    });
+    editorSave.addEventListener('click', () => saveOpenFile(refs));
+    iterateForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      submitFollowUp(refs);
+    });
+
+    return refs;
   }
 
   function updateDetail(job, logs) {
@@ -549,10 +610,18 @@
     r.live.textContent = active ? 'live' : 'closed';
 
     const files = Array.isArray(job.files) ? job.files : [];
-    const filesKey = files.join('\u0000');
+    const filesKey = files.join('\u0000') + (active ? '\u0001active' : '\u0001done');
     if (r.filesKey !== filesKey) {
       r.filesKey = filesKey;
-      r.filesBox.replaceChildren(...files.map((f) => h('span', { class: 'file-chip', text: f })));
+      r.filesBox.replaceChildren(...files.map((f) => h('button', {
+        type: 'button',
+        class: 'file-chip',
+        'data-path': f,
+        'aria-pressed': r.openFile === f ? 'true' : 'false',
+        disabled: active,
+        title: active ? 'Wait for job to finish before editing' : `Edit ${f}`,
+        on: { click: () => openFileEditor(r, f) },
+      }, f)));
       r.filesHint.hidden = files.length > 0;
     }
 
@@ -560,7 +629,121 @@
     r.openLink.href = previewUrl(job.id);
     r.downloadLink.hidden = files.length === 0;
     r.downloadLink.href = downloadUrl(job.id);
+    r.iterateSection.hidden = active;
+    const tpl = state.templates.find((t) => t.id === job.templateId);
+    const cost = tpl ? Number(tpl.creditCost) || 1 : 1;
+    r.iterateCost.textContent = `${cost} ${cost === 1 ? 'credit' : 'credits'}`;
     syncPreview(r, job);
+  }
+
+  function closeFileEditor(r) {
+    r.openFile = null;
+    r.savedContent = '';
+    r.editorArea.value = '';
+    r.editorDirty.hidden = true;
+    r.editorWrap.hidden = true;
+    $$('.file-chip', r.filesBox).forEach((btn) => btn.setAttribute('aria-pressed', 'false'));
+  }
+
+  async function openFileEditor(r, filePath) {
+    if (!detailRefs || detailRefs !== r) return;
+    if (r.openFile === filePath && !r.editorWrap.hidden) {
+      closeFileEditor(r);
+      return;
+    }
+    r.editorPath.textContent = filePath;
+    r.editorDirty.hidden = true;
+    r.editorArea.value = 'Loading…';
+    r.editorArea.disabled = true;
+    r.editorSave.disabled = true;
+    r.editorWrap.hidden = false;
+    r.openFile = filePath;
+    $$('.file-chip', r.filesBox).forEach((btn) => {
+      btn.setAttribute('aria-pressed', btn.dataset.path === filePath ? 'true' : 'false');
+    });
+    try {
+      const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+      const data = await api(`/api/jobs/${encodeURIComponent(r.id)}/files/${encoded}`);
+      if (!detailRefs || detailRefs !== r || r.openFile !== filePath) return;
+      r.savedContent = data && typeof data.content === 'string' ? data.content : '';
+      r.editorArea.value = r.savedContent;
+      r.editorArea.disabled = false;
+      r.editorSave.disabled = false;
+      r.editorArea.focus();
+    } catch (err) {
+      if (!detailRefs || detailRefs !== r || r.openFile !== filePath) return;
+      closeFileEditor(r);
+      showToast(`Could not open ${filePath}: ${err.message}`, 'error');
+    }
+  }
+
+  async function saveOpenFile(r) {
+    if (!detailRefs || detailRefs !== r || !r.openFile || r.savingFile) return;
+    const filePath = r.openFile;
+    const content = r.editorArea.value;
+    r.savingFile = true;
+    r.editorSave.disabled = true;
+    r.editorSave.textContent = 'Saving…';
+    try {
+      const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+      await api(`/api/jobs/${encodeURIComponent(r.id)}/files/${encoded}`, {
+        method: 'PUT',
+        body: JSON.stringify({ content }),
+      });
+      if (!detailRefs || detailRefs !== r || r.openFile !== filePath) return;
+      r.savedContent = content;
+      r.editorDirty.hidden = true;
+      if (r.previewFrame) {
+        r.previewFrame.src = `${previewUrl(r.id)}&_t=${Date.now()}`;
+      }
+      showToast(`Saved ${filePath}.`, 'success');
+    } catch (err) {
+      showToast(`Save failed: ${err.message}`, 'error');
+    } finally {
+      r.savingFile = false;
+      if (detailRefs === r) {
+        r.editorSave.disabled = false;
+        r.editorSave.textContent = 'Save';
+      }
+    }
+  }
+
+  async function submitFollowUp(r) {
+    if (!detailRefs || detailRefs !== r || r.iterating) return;
+    const prompt = r.iterateInput.value.trim();
+    r.iterateError.hidden = true;
+    if (!prompt) {
+      r.iterateError.textContent = 'Enter instructions for the follow-up run.';
+      r.iterateError.hidden = false;
+      return;
+    }
+    r.iterating = true;
+    r.iterateBtn.disabled = true;
+    const label = r.iterateBtn.querySelector('span');
+    const oldLabel = label.textContent;
+    label.textContent = 'Queueing…';
+    try {
+      const job = await api('/api/jobs', {
+        method: 'POST',
+        body: JSON.stringify({ parentJobId: r.id, prompt }),
+      });
+      if (job && job.id) {
+        mergeJob(job);
+        renderJobs();
+        selectJob(job.id);
+        showToast(`Follow-up job ${job.id} queued.`, 'success');
+      }
+      loadMe();
+      loadJobs({ silent: true });
+    } catch (err) {
+      r.iterateError.textContent = err.message;
+      r.iterateError.hidden = false;
+      showToast(`Iterate failed: ${err.message}`, 'error');
+    } finally {
+      r.iterating = false;
+      label.textContent = oldLabel;
+      r.iterateBtn.disabled = false;
+    }
   }
 
   function syncPreview(r, job) {

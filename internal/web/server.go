@@ -3,6 +3,7 @@ package web
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"embed"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
 	"github.com/fzzzn/ax-agent-poc/internal/jobs"
@@ -53,6 +55,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/jobs", s.withTenant(s.handleCreateJob))
 	mux.HandleFunc("GET /api/jobs/{id}", s.withTenant(s.handleGetJob))
 	mux.HandleFunc("GET /api/jobs/{id}/events", s.withTenant(s.handleEvents))
+	mux.HandleFunc("GET /api/jobs/{id}/files/{filepath...}", s.withTenant(s.handleGetFile))
+	mux.HandleFunc("PUT /api/jobs/{id}/files/{filepath...}", s.withTenant(s.handlePutFile))
 	mux.HandleFunc("GET /jobs/{id}/preview", s.withTenant(s.handlePreview))
 	mux.HandleFunc("GET /jobs/{id}/preview/{filepath...}", s.withTenant(s.handlePreview))
 	mux.HandleFunc("GET /jobs/{id}/download", s.withTenant(s.handleDownload))
@@ -125,9 +129,10 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, tenant aut
 
 func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, tenant auth.Tenant) {
 	var req struct {
-		TemplateID string `json:"templateId"`
-		Prompt     string `json:"prompt"`
-		RepoURL    string `json:"repoUrl"`
+		TemplateID  string `json:"templateId"`
+		Prompt      string `json:"prompt"`
+		RepoURL     string `json:"repoUrl"`
+		ParentJobID string `json:"parentJobId"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err := dec.Decode(&req); err != nil {
@@ -137,27 +142,40 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, tenant 
 	req.TemplateID = strings.TrimSpace(req.TemplateID)
 	req.Prompt = strings.TrimSpace(req.Prompt)
 	req.RepoURL = strings.TrimSpace(req.RepoURL)
+	req.ParentJobID = strings.TrimSpace(req.ParentJobID)
 
-	tpl, ok := jobs.TemplateByID(req.TemplateID)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "unknown templateId")
-		return
-	}
 	if req.Prompt == "" {
 		writeError(w, http.StatusBadRequest, "prompt is required")
 		return
 	}
-	if tpl.ID == "repo-review" && !strings.HasPrefix(req.RepoURL, "https://github.com/") {
-		writeError(w, http.StatusBadRequest, "repoUrl must start with https://github.com/")
-		return
-	}
-	if tpl.ID != "repo-review" {
-		req.RepoURL = ""
-	}
 
-	job, err := s.jobs.Submit(tenant.APIKey, tenant.Tenant, tenant.Atespace, tpl.ID, req.Prompt, req.RepoURL)
+	var (
+		job *jobs.Job
+		err error
+	)
+	if req.ParentJobID != "" {
+		job, err = s.jobs.SubmitFollowUp(tenant.APIKey, tenant.Tenant, tenant.Atespace, req.ParentJobID, req.Prompt)
+	} else {
+		tpl, ok := jobs.TemplateByID(req.TemplateID)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "unknown templateId")
+			return
+		}
+		if tpl.ID == "repo-review" && !strings.HasPrefix(req.RepoURL, "https://github.com/") {
+			writeError(w, http.StatusBadRequest, "repoUrl must start with https://github.com/")
+			return
+		}
+		if tpl.ID != "repo-review" {
+			req.RepoURL = ""
+		}
+		job, err = s.jobs.Submit(tenant.APIKey, tenant.Tenant, tenant.Atespace, tpl.ID, req.Prompt, req.RepoURL)
+	}
 	if err != nil {
 		switch {
+		case errors.Is(err, jobs.ErrParentNotFound):
+			writeError(w, http.StatusNotFound, "parent job not found")
+		case errors.Is(err, jobs.ErrParentActive):
+			writeError(w, http.StatusConflict, "parent job is still running")
 		case errors.Is(err, auth.ErrInsufficientCredits):
 			writeError(w, http.StatusPaymentRequired, "insufficient credits")
 		case errors.Is(err, jobs.ErrUnknownTemplate), errors.Is(err, jobs.ErrInvalidRepoURL):
@@ -333,6 +351,98 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, tenant a
 	}
 	_ = tw.Close()
 	_ = gz.Close()
+}
+
+const maxEditableBytes = 2 << 20
+
+func (s *Server) handleGetFile(w http.ResponseWriter, r *http.Request, tenant auth.Tenant) {
+	job, ok := s.ownedJob(tenant, r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	root := filepath.Join(s.dataDir, "artifacts", job.ID)
+	rel := r.PathValue("filepath")
+	dst, err := safePath(root, rel)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	info, err := os.Lstat(dst)
+	if err != nil || !info.Mode().IsRegular() {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if info.Size() > maxEditableBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "file exceeds 2 MiB inline edit limit")
+		return
+	}
+	raw, err := os.ReadFile(dst)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not read file")
+		return
+	}
+	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		writeError(w, http.StatusUnsupportedMediaType, "binary files cannot be edited inline")
+		return
+	}
+	cleanRel, _ := filepath.Rel(root, dst)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":    filepath.ToSlash(cleanRel),
+		"content": string(raw),
+		"size":    len(raw),
+	})
+}
+
+func (s *Server) handlePutFile(w http.ResponseWriter, r *http.Request, tenant auth.Tenant) {
+	job, ok := s.ownedJob(tenant, r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	if job.Status == jobs.StatusQueued || job.Status == jobs.StatusRunning {
+		writeError(w, http.StatusConflict, "cannot edit files while job is running")
+		return
+	}
+	root := filepath.Join(s.dataDir, "artifacts", job.ID)
+	rel := r.PathValue("filepath")
+	dst, err := safePath(root, rel)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	info, err := os.Lstat(dst)
+	if err != nil || !info.Mode().IsRegular() {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEditableBytes+4096))
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	if len(req.Content) > maxEditableBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "file exceeds 2 MiB inline edit limit")
+		return
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, []byte(req.Content), 0o644); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not write file")
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		writeError(w, http.StatusInternalServerError, "could not save file")
+		return
+	}
+	cleanRel, _ := filepath.Rel(root, dst)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path": filepath.ToSlash(cleanRel),
+		"size": len(req.Content),
+	})
 }
 
 func (s *Server) ownedJob(tenant auth.Tenant, id string) (jobs.Job, bool) {

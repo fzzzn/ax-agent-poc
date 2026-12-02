@@ -54,6 +54,7 @@ type Job struct {
 	ID             string     `json:"id"`
 	Tenant         string     `json:"tenant"`
 	TemplateID     string     `json:"templateId"`
+	ParentJobID    string     `json:"parentJobId,omitempty"`
 	Status         Status     `json:"status"`
 	Prompt         string     `json:"prompt"`
 	RepoURL        string     `json:"repoUrl,omitempty"`
@@ -114,6 +115,8 @@ var (
 	ErrUnknownTemplate = errors.New("jobs: unknown template")
 	ErrInvalidRepoURL  = errors.New("jobs: repo url must start with https://github.com/")
 	ErrQueueFull       = errors.New("jobs: queue is full")
+	ErrParentNotFound  = errors.New("jobs: parent job not found")
+	ErrParentActive    = errors.New("jobs: parent job is still running")
 )
 
 // CreditStore is the subset of auth.Store the manager needs.
@@ -136,13 +139,14 @@ type Config struct {
 }
 
 type queuedJob struct {
-	id         string
-	apiKey     string
-	tenant     string
-	atespace   string
-	templateID string
-	prompt     string
-	repoURL    string
+	id          string
+	apiKey      string
+	tenant      string
+	atespace    string
+	templateID  string
+	prompt      string
+	repoURL     string
+	parentJobID string
 }
 
 // Manager owns the queue, workers, and persisted job records.
@@ -220,6 +224,34 @@ func (m *Manager) MaxConcurrent() int { return m.maxConcurrent }
 
 // Submit deducts the template cost, records the job, and enqueues it.
 func (m *Manager) Submit(apiKey, tenant, atespace, templateID, prompt, repoURL string) (*Job, error) {
+	return m.submitJob(apiKey, tenant, atespace, templateID, prompt, repoURL, "")
+}
+
+// SubmitFollowUp creates a child job seeded with parentJobID's exported files.
+func (m *Manager) SubmitFollowUp(apiKey, tenant, atespace, parentJobID, prompt string) (*Job, error) {
+	m.mu.Lock()
+	parent, ok := m.jobs[parentJobID]
+	var tplID, repoURL string
+	var active bool
+	if ok && parent.Tenant == tenant {
+		tplID = parent.TemplateID
+		repoURL = parent.RepoURL
+		active = parent.Status == StatusQueued || parent.Status == StatusRunning
+	} else {
+		ok = false
+	}
+	m.mu.Unlock()
+
+	if !ok {
+		return nil, ErrParentNotFound
+	}
+	if active {
+		return nil, ErrParentActive
+	}
+	return m.submitJob(apiKey, tenant, atespace, tplID, prompt, repoURL, parentJobID)
+}
+
+func (m *Manager) submitJob(apiKey, tenant, atespace, templateID, prompt, repoURL, parentJobID string) (*Job, error) {
 	tpl, ok := templatesByID[templateID]
 	if !ok {
 		return nil, ErrUnknownTemplate
@@ -236,6 +268,7 @@ func (m *Manager) Submit(apiKey, tenant, atespace, templateID, prompt, repoURL s
 		ID:             jobID,
 		Tenant:         tenant,
 		TemplateID:     tpl.ID,
+		ParentJobID:    parentJobID,
 		Status:         StatusQueued,
 		Prompt:         prompt,
 		RepoURL:        repoURL,
@@ -252,13 +285,14 @@ func (m *Manager) Submit(apiKey, tenant, atespace, templateID, prompt, repoURL s
 	m.mu.Unlock()
 
 	item := queuedJob{
-		id:         job.ID,
-		apiKey:     apiKey,
-		tenant:     tenant,
-		atespace:   atespace,
-		templateID: tpl.ID,
-		prompt:     prompt,
-		repoURL:    repoURL,
+		id:          job.ID,
+		apiKey:      apiKey,
+		tenant:      tenant,
+		atespace:    atespace,
+		templateID:  tpl.ID,
+		prompt:      prompt,
+		repoURL:     repoURL,
+		parentJobID: parentJobID,
 	}
 	select {
 	case m.queue <- item:
@@ -336,6 +370,10 @@ func (m *Manager) execute(item queuedJob) {
 	}
 	m.mu.Unlock()
 
+	var seedDir string
+	if item.parentJobID != "" {
+		seedDir = filepath.Join(m.dataDir, "artifacts", item.parentJobID)
+	}
 	spec := axclient.TaskSpec{
 		Name:       item.id,
 		AteSpace:   item.atespace,
@@ -345,6 +383,7 @@ func (m *Manager) execute(item queuedJob) {
 		Prompt:     buildPrompt(item),
 		RepoURL:    item.repoURL,
 		TemplateID: item.templateID,
+		SeedDir:    seedDir,
 	}
 	if err := m.cfg.Runner.RunTask(ctx, spec); err != nil {
 		// The sandbox never started, so give the credit back.
@@ -537,6 +576,31 @@ func (m *Manager) dropOrderLocked(id string) {
 }
 
 func buildPrompt(item queuedJob) string {
+	if item.parentJobID != "" {
+		switch item.templateID {
+		case "landing-page":
+			return fmt.Sprintf(
+				"Existing files from the previous iteration are already in /workspace. "+
+					"Inspect /workspace and edit the existing files (saving the updated page to /workspace/index.html) "+
+					"while preserving parts that still fit. Do not write deliverables outside /workspace.\n\nRequested changes:\n%s",
+				item.prompt,
+			)
+		case "repo-review":
+			return fmt.Sprintf(
+				"Existing files from the previous iteration (from %s) are already in /workspace. "+
+					"Inspect /workspace and update the work there, saving an updated unified git diff patch to /workspace/changes.patch "+
+					"(and/or review notes to /workspace/review.md) while preserving parts that still fit. Do not write deliverables outside /workspace.\n\nRequested changes:\n%s",
+				item.repoURL, item.prompt,
+			)
+		default:
+			return fmt.Sprintf(
+				"Existing files from the previous iteration are already in /workspace. "+
+					"Inspect /workspace and edit or extend those files while preserving parts that still fit. "+
+					"Save all output files inside /workspace (not /tmp).\n\nRequested changes:\n%s",
+				item.prompt,
+			)
+		}
+	}
 	switch item.templateID {
 	case "landing-page":
 		return fmt.Sprintf(

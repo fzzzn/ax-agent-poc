@@ -50,6 +50,7 @@ type fakeRunner struct {
 	runDelay    time.Duration
 	failRun     bool
 	artifact    string
+	lastSpec    axclient.TaskSpec
 	exported    []string
 	deleted     []string
 }
@@ -58,6 +59,7 @@ var _ axclient.Runner = (*fakeRunner)(nil)
 
 func (f *fakeRunner) RunTask(ctx context.Context, spec axclient.TaskSpec) error {
 	f.mu.Lock()
+	f.lastSpec = spec
 	if f.failRun {
 		f.mu.Unlock()
 		return errors.New("sandbox refused task")
@@ -342,5 +344,55 @@ func TestBuildPromptTemplates(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubmitFollowUpSeedsFromParent(t *testing.T) {
+	dir := t.TempDir()
+	credits := &memCredits{balances: map[string]int{"key": 5}}
+	runner := &fakeRunner{runDelay: 60 * time.Millisecond, artifact: "index.html"}
+	mgr := newManager(t, dir, runner, credits, 1)
+
+	parent, err := mgr.Submit("key", "demo", "default", "landing-page", "initial site", "")
+	if err != nil {
+		t.Fatalf("Submit parent: %v", err)
+	}
+	if _, err := mgr.SubmitFollowUp("key", "demo", "default", parent.ID, "while active"); !errors.Is(err, ErrParentActive) {
+		t.Fatalf("SubmitFollowUp while active = %v, want ErrParentActive", err)
+	}
+	if _, err := mgr.SubmitFollowUp("key", "other-tenant", "default", parent.ID, "wrong tenant"); !errors.Is(err, ErrParentNotFound) {
+		t.Fatalf("SubmitFollowUp cross-tenant = %v, want ErrParentNotFound", err)
+	}
+	if _, err := mgr.SubmitFollowUp("key", "demo", "default", "af-missing", "nope"); !errors.Is(err, ErrParentNotFound) {
+		t.Fatalf("SubmitFollowUp missing = %v, want ErrParentNotFound", err)
+	}
+
+	waitStatus(t, mgr, parent.ID, StatusCompleted)
+
+	child, err := mgr.SubmitFollowUp("key", "demo", "default", parent.ID, "make header blue")
+	if err != nil {
+		t.Fatalf("SubmitFollowUp: %v", err)
+	}
+	if child.ParentJobID != parent.ID {
+		t.Fatalf("child.ParentJobID = %q, want %q", child.ParentJobID, parent.ID)
+	}
+	doneChild := waitStatus(t, mgr, child.ID, StatusCompleted)
+	if doneChild.ParentJobID != parent.ID {
+		t.Fatalf("completed child.ParentJobID = %q, want %q", doneChild.ParentJobID, parent.ID)
+	}
+
+	runner.mu.Lock()
+	lastSpec := runner.lastSpec
+	runner.mu.Unlock()
+
+	wantSeed := filepath.Join(dir, "artifacts", parent.ID)
+	if lastSpec.SeedDir != wantSeed {
+		t.Fatalf("SeedDir = %q, want %q", lastSpec.SeedDir, wantSeed)
+	}
+	if !strings.Contains(lastSpec.Prompt, "previous iteration") || !strings.Contains(lastSpec.Prompt, "make header blue") {
+		t.Fatalf("follow-up prompt = %q, missing expected iteration instructions", lastSpec.Prompt)
+	}
+	if got := credits.balance("key"); got != 3 {
+		t.Fatalf("credits = %d, want 3", got)
 	}
 }

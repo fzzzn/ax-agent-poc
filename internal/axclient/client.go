@@ -4,17 +4,21 @@ package axclient
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // TaskSpec describes one sandbox task.
@@ -27,6 +31,7 @@ type TaskSpec struct {
 	Prompt     string
 	RepoURL    string
 	TemplateID string
+	SeedDir    string
 }
 
 // Runner is the set of sandbox operations the job manager needs.
@@ -38,8 +43,9 @@ type Runner interface {
 	DeleteTask(ctx context.Context, atespace, name string) error
 }
 
-// ompScript runs the agent, tees its log, and records the exit code for polling.
-const ompScript = `mkdir -p /workspace/.ax; cd /workspace; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
+// ompScript waits for workspace seeding when AF_SEED=1, extracts the seed into /workspace,
+// runs the agent in /workspace, tees its log, and records the exit code for polling.
+const ompScript = `mkdir -p /workspace/.ax; if [ "${AF_SEED:-0}" = "1" ]; then i=0; while [ ! -f /tmp/af-seed.ready ]; do i=$((i+1)); [ "$i" -gt 600 ] && exit 1; sleep 0.2; done; base64 -d /tmp/af-seed.b64 | tar -C /workspace -xzf - || exit 1; rm -f /tmp/af-seed.b64 /tmp/af-seed.ready; fi; cd /workspace; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
 
 // CLIRunner talks to the sandbox fleet through the ax binary.
 type CLIRunner struct {
@@ -95,7 +101,14 @@ type namedRef struct {
 	Name string `json:"name"`
 }
 
-func manifest(spec TaskSpec, image string) ([]byte, error) {
+func manifest(spec TaskSpec, image string, seed bool) ([]byte, error) {
+	env := []taskEnvVar{
+		{Name: "OPENAI_API_KEY", Value: "placeholder"},
+		{Name: "PI_CODING_AGENT_DIR", Value: "/workspace/.omp/agent"},
+	}
+	if seed {
+		env = append(env, taskEnvVar{Name: "AF_SEED", Value: "1"})
+	}
 	m := taskManifest{
 		APIVersion: "ax.io/v1alpha1",
 		Kind:       "Task",
@@ -116,10 +129,7 @@ func manifest(spec TaskSpec, image string) ([]byte, error) {
 			Commands: []string{
 				"bash", "-lc", ompScript, "--", spec.Model, spec.Prompt,
 			},
-			Env: []taskEnvVar{
-				{Name: "OPENAI_API_KEY", Value: "placeholder"},
-				{Name: "PI_CODING_AGENT_DIR", Value: "/workspace/.omp/agent"},
-			},
+			Env:       env,
 			Debug:     true,
 			Workspace: namedRef{Name: spec.Workspace},
 			Gateway:   namedRef{Name: spec.Gateway},
@@ -132,9 +142,13 @@ func manifest(spec TaskSpec, image string) ([]byte, error) {
 	return raw, nil
 }
 
-// RunTask applies the task manifest and resumes it in the sandbox.
+// RunTask applies the task manifest, resumes it in the sandbox, and seeds /workspace if requested.
 func (c *CLIRunner) RunTask(ctx context.Context, spec TaskSpec) error {
-	raw, err := manifest(spec, c.Image)
+	seedArchive, err := packSeedDir(spec.SeedDir)
+	if err != nil {
+		return err
+	}
+	raw, err := manifest(spec, c.Image, len(seedArchive) > 0)
 	if err != nil {
 		return err
 	}
@@ -146,6 +160,157 @@ func (c *CLIRunner) RunTask(ctx context.Context, spec TaskSpec) error {
 	resume := exec.CommandContext(ctx, c.bin(), "-a", spec.AteSpace, "resume", "task", spec.Name)
 	if out, err := resume.CombinedOutput(); err != nil {
 		return fmt.Errorf("axclient: resume task %s: %w: %s", spec.Name, err, strings.TrimSpace(string(out)))
+	}
+	if len(seedArchive) > 0 {
+		if err := c.seedWorkspace(ctx, spec.AteSpace, spec.Name, seedArchive); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const maxSeedBytes = 5 << 20
+
+var seedSkipRoots = map[string]bool{
+	".ax":     true,
+	".cache":  true,
+	".config": true,
+	".local":  true,
+	".npm":    true,
+	".omp":    true,
+	".o2":     true,
+}
+
+func packSeedDir(seedDir string) ([]byte, error) {
+	if seedDir == "" {
+		return nil, nil
+	}
+	info, err := os.Stat(seedDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("axclient: stat seed dir: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("axclient: seed path %q is not a directory", seedDir)
+	}
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	var totalBytes int64
+	var count int
+
+	walkErr := filepath.WalkDir(seedDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(seedDir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		top := strings.SplitN(slashRel, "/", 2)[0]
+		if seedSkipRoots[top] {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("axclient: seed path %q cannot contain symlinks", slashRel)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("axclient: seed path %q is not a regular file", slashRel)
+		}
+		totalBytes += fi.Size()
+		if totalBytes > maxSeedBytes {
+			return fmt.Errorf("axclient: seed directory exceeds %d bytes", maxSeedBytes)
+		}
+		hdr, err := tar.FileInfoHeader(fi, "")
+		if err != nil {
+			return err
+		}
+		hdr.Name = slashRel
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(tw, f)
+		if closeErr := f.Close(); copyErr == nil {
+			copyErr = closeErr
+		}
+		if copyErr != nil {
+			return copyErr
+		}
+		count++
+		return nil
+	})
+	if walkErr != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		return nil, walkErr
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return nil, fmt.Errorf("axclient: close seed tar: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return nil, fmt.Errorf("axclient: close seed gzip: %w", err)
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	return buf.Bytes(), nil
+}
+
+func (c *CLIRunner) seedWorkspace(ctx context.Context, atespace, name string, archive []byte) error {
+	encoded := base64.StdEncoding.EncodeToString(archive)
+
+	var initErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		if _, initErr = c.ssh(ctx, atespace, name, "rm -f /tmp/af-seed.ready && : > /tmp/af-seed.b64"); initErr == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if initErr != nil {
+		return fmt.Errorf("axclient: init seed: %w", initErr)
+	}
+
+	const chunkSize = 32 * 1024
+	for offset := 0; offset < len(encoded); offset += chunkSize {
+		end := offset + chunkSize
+		if end > len(encoded) {
+			end = len(encoded)
+		}
+		chunk := encoded[offset:end]
+		cmd := fmt.Sprintf("printf '%%s' '%s' >> /tmp/af-seed.b64", chunk)
+		if _, err := c.ssh(ctx, atespace, name, cmd); err != nil {
+			return fmt.Errorf("axclient: upload seed chunk: %w", err)
+		}
+	}
+
+	if _, err := c.ssh(ctx, atespace, name, "touch /tmp/af-seed.ready"); err != nil {
+		return fmt.Errorf("axclient: signal seed ready: %w", err)
 	}
 	return nil
 }
