@@ -33,69 +33,250 @@
     const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
     let i = 0;
 
-    const appendInline = (parent, line) => {
-      const rx = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    const isTableSep = (line) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(line);
+
+    const splitTableRow = (line) => {
+      let s = line.trim();
+      if (s.startsWith('|')) s = s.slice(1);
+      if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+      const cells = [];
+      let cur = '';
+      let inCode = false;
+      for (let idx = 0; idx < s.length; idx++) {
+        const ch = s[idx];
+        if (ch === '\\' && idx + 1 < s.length && s[idx + 1] === '|') {
+          cur += '|';
+          idx++;
+          continue;
+        }
+        if (ch === '`') {
+          inCode = !inCode;
+          cur += ch;
+          continue;
+        }
+        if (ch === '|' && !inCode) {
+          cells.push(cur.trim());
+          cur = '';
+          continue;
+        }
+        cur += ch;
+      }
+      cells.push(cur.trim());
+      return cells;
+    };
+
+    const parseAligns = (sepLine) => splitTableRow(sepLine).map((cell) => {
+      const left = cell.startsWith(':');
+      const right = cell.endsWith(':');
+      if (left && right) return 'center';
+      if (right) return 'right';
+      return 'left';
+    });
+
+    const isBlockStart = (idx) => {
+      if (idx >= lines.length) return true;
+      const l = lines[idx];
+      if (l.trim() === '') return true;
+      if (/^\s*```/.test(l)) return true;
+      if (/^#{1,6}\s+/.test(l)) return true;
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(l)) return true;
+      if (/^\s*>\s?/.test(l)) return true;
+      if (/^\s*[-*+]\s+/.test(l)) return true;
+      if (/^\s*\d+\.\s+/.test(l)) return true;
+      if (l.includes('|') && idx + 1 < lines.length && isTableSep(lines[idx + 1])) return true;
+      return false;
+    };
+
+    const appendInline = (parent, text) => {
+      const rx = /(`[^`\n]+`|\[[^\]\n]+\]\([^\s)]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|(?:^|(?<=[\s(\["']))_[^_\n]+_(?=$|[\s.,!?;:)\]"']))/g;
       let last = 0;
       let m;
-      while ((m = rx.exec(line)) !== null) {
-        if (m.index > last) parent.append(document.createTextNode(line.slice(last, m.index)));
+      while ((m = rx.exec(text)) !== null) {
+        if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
         const tok = m[0];
         if (tok.startsWith('`')) {
           const code = document.createElement('code');
           code.textContent = tok.slice(1, -1);
           parent.append(code);
-        } else {
+        } else if (tok.startsWith('[')) {
+          const sep = tok.indexOf('](');
+          const label = tok.slice(1, sep);
+          const url = tok.slice(sep + 2, -1);
+          if (/^(https?:\/\/|mailto:)/i.test(url)) {
+            const a = document.createElement('a');
+            a.href = url;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            appendInline(a, label);
+            parent.append(a);
+          } else {
+            parent.append(document.createTextNode(tok));
+          }
+        } else if (tok.startsWith('**') || tok.startsWith('__')) {
           const strong = document.createElement('strong');
-          strong.textContent = tok.slice(2, -2);
+          appendInline(strong, tok.slice(2, -2));
           parent.append(strong);
+        } else if (tok.startsWith('~~')) {
+          const del = document.createElement('del');
+          appendInline(del, tok.slice(2, -2));
+          parent.append(del);
+        } else {
+          const em = document.createElement('em');
+          appendInline(em, tok.slice(1, -1));
+          parent.append(em);
         }
         last = rx.lastIndex;
       }
-      if (last < line.length) parent.append(document.createTextNode(line.slice(last)));
+      if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
     };
 
     while (i < lines.length) {
       const line = lines[i];
-      if (line.startsWith('```')) {
+      if (/^\s*```/.test(line)) {
+        const lang = line.replace(/^\s*```/, '').trim();
         const codeLines = [];
         i++;
-        while (i < lines.length && !lines[i].startsWith('```')) {
+        while (i < lines.length && !/^\s*```/.test(lines[i])) {
           codeLines.push(lines[i]);
           i++;
         }
-        i++;
+        if (i < lines.length) i++;
+        const rawCode = codeLines.join('\n');
+        const wrap = document.createElement('div');
+        wrap.className = 'md-code';
+        const head = document.createElement('div');
+        head.className = 'md-code-head';
+        const langSpan = document.createElement('span');
+        langSpan.textContent = lang || 'code';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'md-code-copy';
+        copyBtn.textContent = 'Copy';
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(rawCode);
+            copyBtn.textContent = 'Copied';
+            setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+          } catch (_) { /* ignore */ }
+        });
+        head.append(langSpan, copyBtn);
         const pre = document.createElement('pre');
         const code = document.createElement('code');
-        code.textContent = codeLines.join('\n');
+        code.textContent = rawCode;
         pre.append(code);
-        frag.append(pre);
+        wrap.append(head, pre);
+        frag.append(wrap);
         continue;
       }
-      if (/^#{1,3}\s+/.test(line)) {
-        const lvl = line.match(/^(#{1,3})/)[1].length;
+
+      if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = splitTableRow(line);
+        const aligns = parseAligns(lines[i + 1]);
+        i += 2;
+        const wrap = document.createElement('div');
+        wrap.className = 'md-table-wrap';
+        const table = document.createElement('table');
+        table.className = 'md-table';
+        const thead = document.createElement('thead');
+        const htr = document.createElement('tr');
+        headers.forEach((hText, colIdx) => {
+          const th = document.createElement('th');
+          if (aligns[colIdx] && aligns[colIdx] !== 'left') th.style.textAlign = aligns[colIdx];
+          appendInline(th, hText);
+          htr.append(th);
+        });
+        thead.append(htr);
+        table.append(thead);
+        const tbody = document.createElement('tbody');
+        while (i < lines.length && lines[i].trim() !== '' && lines[i].includes('|') && !/^\s*```/.test(lines[i])) {
+          const cells = splitTableRow(lines[i]);
+          const tr = document.createElement('tr');
+          for (let colIdx = 0; colIdx < Math.max(headers.length, cells.length); colIdx++) {
+            const td = document.createElement('td');
+            if (aligns[colIdx] && aligns[colIdx] !== 'left') td.style.textAlign = aligns[colIdx];
+            appendInline(td, cells[colIdx] || '');
+            tr.append(td);
+          }
+          tbody.append(tr);
+          i++;
+        }
+        table.append(tbody);
+        wrap.append(table);
+        frag.append(wrap);
+        continue;
+      }
+
+      if (/^#{1,6}\s+/.test(line)) {
+        const lvl = line.match(/^(#{1,6})/)[1].length;
         const hEl = document.createElement(`h${lvl}`);
-        appendInline(hEl, line.replace(/^#{1,3}\s+/, ''));
+        appendInline(hEl, line.replace(/^#{1,6}\s+/, ''));
         frag.append(hEl);
         i++;
         continue;
       }
-      if (/^[-*]\s+/.test(line)) {
+
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        frag.append(document.createElement('hr'));
+        i++;
+        continue;
+      }
+
+      if (/^\s*>\s?/.test(line)) {
+        const qLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+          i++;
+        }
+        const bq = document.createElement('blockquote');
+        bq.append(renderMarkdown(qLines.join('\n')));
+        frag.append(bq);
+        continue;
+      }
+
+      if (/^\s*[-*+]\s+/.test(line)) {
         const ul = document.createElement('ul');
-        while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const itemText = lines[i].replace(/^\s*[-*+]\s+/, '');
           const li = document.createElement('li');
-          appendInline(li, lines[i].replace(/^[-*]\s+/, ''));
+          const taskMatch = itemText.match(/^\[([ xX])\]\s+(.*)$/);
+          if (taskMatch) {
+            li.className = 'md-task-item';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.disabled = true;
+            cb.checked = taskMatch[1].toLowerCase() === 'x';
+            const span = document.createElement('span');
+            appendInline(span, taskMatch[2]);
+            li.append(cb, span);
+          } else {
+            appendInline(li, itemText);
+          }
           ul.append(li);
           i++;
         }
         frag.append(ul);
         continue;
       }
+
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const ol = document.createElement('ol');
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = document.createElement('li');
+          appendInline(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+          ol.append(li);
+          i++;
+        }
+        frag.append(ol);
+        continue;
+      }
+
       if (line.trim() === '') {
         i++;
         continue;
       }
+
       const pLines = [];
-      while (i < lines.length && lines[i].trim() !== '' && !lines[i].startsWith('```') && !/^#{1,3}\s+/.test(lines[i]) && !/^[-*]\s+/.test(lines[i])) {
+      while (i < lines.length && !isBlockStart(i)) {
         pLines.push(lines[i]);
         i++;
       }
