@@ -870,6 +870,17 @@
     }
   }
 
+  function previewSandboxAttr() {
+    if (state.user && state.user.previewOrigin) {
+      try {
+        if (new URL(state.user.previewOrigin).origin !== window.location.origin) {
+          return 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups';
+        }
+      } catch (_) { /* ignore */ }
+    }
+    return 'allow-scripts allow-forms';
+  }
+
   function syncPreview(r, job) {
     const has = hasIndex(job.files);
     if (has) {
@@ -877,7 +888,7 @@
         r.previewFrame = h('iframe', {
           src: previewUrl(job.id),
           title: `Live preview of ${job.id}`,
-          sandbox: 'allow-scripts',
+          sandbox: previewSandboxAttr(),
           loading: 'lazy',
         });
         r.previewMount.replaceChildren(h('div', { class: 'preview-grid' },
@@ -1329,6 +1340,6 @@
     setInterval(pollActive, 15000);
   }
 
-  window.AF = { api, h, showToast, fmtDate, loadMe, state };
+  window.AF = { api, h, showToast, fmtDate, loadMe, previewSandboxAttr, state };
   init();
 })();

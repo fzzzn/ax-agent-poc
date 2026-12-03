@@ -44,6 +44,7 @@ func initLogger() *slog.Logger {
 func run(logger *slog.Logger) error {
 	addr := env("ADDR", "127.0.0.1:8090")
 	publicURL := strings.TrimRight(env("PUBLIC_URL", ""), "/")
+	previewOrigin := strings.TrimRight(env("PREVIEW_ORIGIN", ""), "/")
 	cookieSecure := envBool("COOKIE_SECURE", strings.HasPrefix(publicURL, "https://"))
 	trustProxy := envBool("TRUST_PROXY", false)
 
@@ -155,6 +156,7 @@ func run(logger *slog.Logger) error {
 
 	srv := web.New(authSvc, ghOAuth, mgr, store, database, web.ServerConfig{
 		PublicURL:      publicURL,
+		PreviewOrigin:  previewOrigin,
 		CookieSecure:   cookieSecure,
 		TrustProxy:     trustProxy,
 		StorageBackend: storageBackend,

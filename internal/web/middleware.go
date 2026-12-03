@@ -114,6 +114,13 @@ func newRequestID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func stripPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
+}
+
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := r.Header.Get("X-Request-Id")
@@ -122,18 +129,28 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-Id", reqID)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if strings.HasPrefix(r.URL.Path, "/p/") || strings.HasPrefix(r.URL.Path, "/pt/") {
+
+		if s.crossOriginPreview && strings.EqualFold(stripPort(r.Host), s.previewHost) {
+			if !strings.HasPrefix(r.URL.Path, "/p/") && !strings.HasPrefix(r.URL.Path, "/pt/") && r.URL.Path != "/healthz" {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
+		}
+
+		isSignedPreview := strings.HasPrefix(r.URL.Path, "/p/") || strings.HasPrefix(r.URL.Path, "/pt/")
+		if isSignedPreview {
 			w.Header().Set("Referrer-Policy", "no-referrer")
 		} else {
 			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		}
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		isPreview := strings.HasPrefix(r.URL.Path, "/p/") ||
-			strings.HasPrefix(r.URL.Path, "/pt/") ||
+		isPreview := isSignedPreview ||
 			(strings.HasPrefix(r.URL.Path, "/jobs/") && strings.Contains(r.URL.Path, "/preview")) ||
 			(strings.HasPrefix(r.URL.Path, "/threads/") && strings.Contains(r.URL.Path, "/preview"))
 		if isPreview {
-			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+			if !(isSignedPreview && s.crossOriginPreview) {
+				w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+			}
 		} else {
 			w.Header().Set("X-Frame-Options", "DENY")
 		}

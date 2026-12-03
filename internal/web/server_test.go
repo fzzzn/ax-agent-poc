@@ -223,7 +223,7 @@ func TestAuthAPIKeysCSRFAndJobFlow(t *testing.T) {
 	if signedRec.Code != http.StatusOK || signedRec.Body.String() != "<h1>edited</h1>" {
 		t.Fatalf("signed preview = %d %q", signedRec.Code, signedRec.Body.String())
 	}
-	if signedRec.Header().Get("Content-Security-Policy") != "sandbox allow-scripts" ||
+	if signedRec.Header().Get("Content-Security-Policy") != "sandbox allow-scripts allow-forms" ||
 		signedRec.Header().Get("Cache-Control") != "no-store" ||
 		signedRec.Header().Get("X-Frame-Options") != "SAMEORIGIN" ||
 		signedRec.Header().Get("Referrer-Policy") != "no-referrer" {
@@ -528,5 +528,110 @@ func TestSignedPreviewMultiFileAndSecurity(t *testing.T) {
 	h.ServeHTTP(expRec, expReq)
 	if expRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expired token = %d, want 401", expRec.Code)
+	}
+}
+
+func TestCrossOriginPreviewIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	database, err := db.Open("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSvc := auth.New(database, auth.Config{SignupCredits: 10, SessionTTL: time.Hour})
+	mgr, err := jobs.New(jobs.Config{
+		DB: database, Storage: store, MaxConcurrent: 1, Timeout: 5 * time.Second,
+		PollInterval: 5 * time.Millisecond, Runner: &stubRunner{artifact: "index.html"}, Credits: authSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+
+	srv := New(authSvc, nil, mgr, store, database, ServerConfig{
+		PublicURL:      "https://app.example.test",
+		PreviewOrigin:  "https://preview.example.test",
+		StorageBackend: "volume",
+	})
+	h := srv.Handler()
+	cookie := registerUserCookie(t, h, "alice@example.com")
+
+	if err := store.WriteFile(ctx, "job-x", "index.html", []byte("<h1>isolated</h1>")); err != nil {
+		t.Fatal(err)
+	}
+	// Create job row owned by alice.
+	jobReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(`{"templateId":"landing-page","prompt":"hi"}`))
+	jobReq.Host = "app.example.test"
+	jobReq.Header.Set("Origin", "https://app.example.test")
+	jobReq.AddCookie(cookie)
+	jobRec := httptest.NewRecorder()
+	h.ServeHTTP(jobRec, jobReq)
+	var created jobs.Job
+	_ = json.Unmarshal(jobRec.Body.Bytes(), &created)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if g, ok := mgr.Get(ctx, created.ID); ok && g.Status == jobs.StatusCompleted {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// /api/me exposes previewOrigin.
+	meReq := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	meReq.AddCookie(cookie)
+	meRec := httptest.NewRecorder()
+	h.ServeHTTP(meRec, meReq)
+	if !strings.Contains(meRec.Body.String(), `"previewOrigin":"https://preview.example.test"`) {
+		t.Fatalf("/api/me missing previewOrigin: %s", meRec.Body.String())
+	}
+
+	// /jobs/{id}/preview/index.html redirects to cross-origin PREVIEW_ORIGIN.
+	prevReq := httptest.NewRequest(http.MethodGet, "/jobs/"+created.ID+"/preview/index.html", nil)
+	prevReq.Host = "app.example.test"
+	prevReq.AddCookie(cookie)
+	prevRec := httptest.NewRecorder()
+	h.ServeHTTP(prevRec, prevReq)
+	if prevRec.Code != http.StatusFound {
+		t.Fatalf("redirect = %d, want 302", prevRec.Code)
+	}
+	loc := prevRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, "https://preview.example.test/p/") {
+		t.Fatalf("Location = %q, want prefix https://preview.example.test/p/", loc)
+	}
+
+	// Signed preview on preview host sets allow-same-origin + frame-ancestors and omits X-Frame-Options.
+	signedPath := strings.TrimPrefix(loc, "https://preview.example.test")
+	sReq := httptest.NewRequest(http.MethodGet, signedPath, nil)
+	sReq.Host = "preview.example.test"
+	sRec := httptest.NewRecorder()
+	h.ServeHTTP(sRec, sReq)
+	if sRec.Code != http.StatusOK {
+		t.Fatalf("signed cross-origin preview = %d (%s)", sRec.Code, sRec.Body.String())
+	}
+	csp := sRec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "allow-same-origin") || !strings.Contains(csp, "frame-ancestors https://app.example.test") {
+		t.Fatalf("unexpected CSP = %q", csp)
+	}
+	if xfo := sRec.Header().Get("X-Frame-Options"); xfo != "" {
+		t.Fatalf("expected empty X-Frame-Options on cross-origin preview, got %q", xfo)
+	}
+
+	// Preview host must block /api/me and / with 404.
+	for _, blocked := range []string{"/", "/api/me"} {
+		bReq := httptest.NewRequest(http.MethodGet, blocked, nil)
+		bReq.Host = "preview.example.test"
+		bRec := httptest.NewRecorder()
+		h.ServeHTTP(bRec, bReq)
+		if bRec.Code != http.StatusNotFound {
+			t.Fatalf("preview host %s = %d, want 404", blocked, bRec.Code)
+		}
 	}
 }

@@ -46,6 +46,7 @@ const (
 // ServerConfig holds runtime HTTP and security settings.
 type ServerConfig struct {
 	PublicURL      string
+	PreviewOrigin  string
 	CookieSecure   bool
 	TrustProxy     bool
 	StorageBackend string
@@ -56,16 +57,19 @@ type ServerConfig struct {
 
 // Server wires auth, jobs, storage, and DB into HTTP handlers.
 type Server struct {
-	auth          *auth.Service
-	github        *auth.GitHubOAuth
-	jobs          *jobs.Manager
-	storage       storage.Store
-	db            *db.DB
-	cfg           ServerConfig
-	staticFS      fs.FS
-	apiLimiter    *rateLimiter
-	authLimiter   *rateLimiter
-	previewSecret []byte
+	auth               *auth.Service
+	github             *auth.GitHubOAuth
+	jobs               *jobs.Manager
+	storage            storage.Store
+	db                 *db.DB
+	cfg                ServerConfig
+	staticFS           fs.FS
+	apiLimiter         *rateLimiter
+	authLimiter        *rateLimiter
+	previewSecret      []byte
+	previewHost        string
+	crossOriginPreview bool
+	publicOrigin       string
 }
 
 // New builds the HTTP layer.
@@ -77,21 +81,37 @@ func New(authSvc *auth.Service, gh *auth.GitHubOAuth, mgr *jobs.Manager, store s
 	if cfg.StorageBackend == "" {
 		cfg.StorageBackend = "volume"
 	}
+	cfg.PreviewOrigin = strings.TrimRight(strings.TrimSpace(cfg.PreviewOrigin), "/")
+	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
+
+	var previewHost, publicHost, publicOrigin string
+	if u, err := url.Parse(cfg.PreviewOrigin); err == nil && u.Host != "" {
+		previewHost = strings.ToLower(stripPort(u.Host))
+	}
+	if u, err := url.Parse(cfg.PublicURL); err == nil && u.Host != "" {
+		publicHost = strings.ToLower(stripPort(u.Host))
+		publicOrigin = u.Scheme + "://" + u.Host
+	}
+	crossOrigin := previewHost != "" && previewHost != publicHost
+
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
 		panic("web: preview secret: " + err.Error())
 	}
 	return &Server{
-		auth:          authSvc,
-		github:        gh,
-		jobs:          mgr,
-		storage:       store,
-		db:            database,
-		cfg:           cfg,
-		staticFS:      sub,
-		apiLimiter:    newRateLimiter(120, 40),
-		authLimiter:   newRateLimiter(10, 15),
-		previewSecret: secret,
+		auth:               authSvc,
+		github:             gh,
+		jobs:               mgr,
+		storage:            store,
+		db:                 database,
+		cfg:                cfg,
+		staticFS:           sub,
+		apiLimiter:         newRateLimiter(120, 40),
+		authLimiter:        newRateLimiter(10, 15),
+		previewSecret:      secret,
+		previewHost:        previewHost,
+		crossOriginPreview: crossOrigin,
+		publicOrigin:       publicOrigin,
 	}
 }
 
@@ -422,6 +442,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, user auth.User
 		"role":           user.Role,
 		"maxConcurrent":  s.jobs.MaxConcurrent(),
 		"storageBackend": s.cfg.StorageBackend,
+		"previewOrigin":  s.cfg.PreviewOrigin,
 	})
 }
 
@@ -647,6 +668,28 @@ func (s *Server) verifyPreviewToken(token, jobID string, now time.Time) bool {
 	return hmac.Equal(gotMAC, mac.Sum(nil))
 }
 
+func (s *Server) previewCSP() string {
+	if s.crossOriginPreview {
+		ancestors := "'self'"
+		if s.publicOrigin != "" {
+			ancestors = s.publicOrigin
+		}
+		return "sandbox allow-scripts allow-same-origin allow-forms allow-modals allow-popups; frame-ancestors " + ancestors
+	}
+	return "sandbox allow-scripts allow-forms"
+}
+
+func (s *Server) previewRedirectURL(prefix, token, id, cleanPath, rawQuery string) string {
+	target := "/" + prefix + "/" + token + "/" + url.PathEscape(id) + "/" + cleanPath
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	if s.crossOriginPreview {
+		return s.cfg.PreviewOrigin + target
+	}
+	return target
+}
+
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, user auth.User) {
 	job, ok := s.ownedJob(r.Context(), user, r.PathValue("id"))
 	if !ok {
@@ -663,10 +706,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, user auth
 		return
 	}
 	tok := s.signPreviewToken(job.ID, time.Now().Add(previewTokenTTL))
-	target := "/p/" + tok + "/" + url.PathEscape(job.ID) + "/" + clean
-	if r.URL.RawQuery != "" {
-		target += "?" + r.URL.RawQuery
-	}
+	target := s.previewRedirectURL("p", tok, job.ID, clean, r.URL.RawQuery)
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, target, http.StatusFound)
 }
@@ -704,7 +744,7 @@ func (s *Server) handleSignedPreview(w http.ResponseWriter, r *http.Request) {
 		ct = http.DetectContentType(raw)
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
+	w.Header().Set("Content-Security-Policy", s.previewCSP())
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)

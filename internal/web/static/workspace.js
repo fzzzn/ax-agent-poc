@@ -650,6 +650,9 @@
       return;
     }
     const url = `/threads/${encodeURIComponent(ws.selectedId)}/preview/index.html`;
+    if (af() && af().previewSandboxAttr) {
+      frame.setAttribute('sandbox', af().previewSandboxAttr());
+    }
     openLink.href = url;
     openLink.hidden = false;
     empty.hidden = true;

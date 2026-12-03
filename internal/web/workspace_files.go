@@ -169,10 +169,7 @@ func (s *Server) handleThreadPreview(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 	tok := s.signPreviewToken(th.ID, time.Now().Add(previewTokenTTL))
-	target := "/pt/" + tok + "/" + url.PathEscape(th.ID) + "/" + clean
-	if r.URL.RawQuery != "" {
-		target += "?" + r.URL.RawQuery
-	}
+	target := s.previewRedirectURL("pt", tok, th.ID, clean, r.URL.RawQuery)
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, target, http.StatusFound)
 }
@@ -209,7 +206,7 @@ func (s *Server) handleSignedThreadPreview(w http.ResponseWriter, r *http.Reques
 		ct = http.DetectContentType(raw)
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
+	w.Header().Set("Content-Security-Policy", s.previewCSP())
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
