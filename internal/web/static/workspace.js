@@ -24,6 +24,7 @@
     es: null,
     liveMsg: null, // { id, thinking, text, tools: Map }
   };
+  const chatEmptyEl = $('#ws-chat-empty');
 
   const af = () => window.AF;
 
@@ -286,10 +287,13 @@
 
   function renderMessages() {
     const box = $('#ws-messages');
-    const empty = $('#ws-chat-empty');
     if (!ws.selectedId || (ws.messages.length === 0 && !ws.liveMsg)) {
-      box.replaceChildren(empty);
-      empty.hidden = false;
+      if (chatEmptyEl) {
+        chatEmptyEl.hidden = false;
+        box.replaceChildren(chatEmptyEl);
+      } else {
+        box.replaceChildren();
+      }
       return;
     }
 
