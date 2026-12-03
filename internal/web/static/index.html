@@ -1,10 +1,13 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
   <title>AgentForge — Agent Task Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
   <link rel="stylesheet" href="/static/styles.css">
   <link rel="stylesheet" href="/static/workspace.css">
 </head>
@@ -12,34 +15,77 @@
   <a class="skip-link" href="#main">Skip to content</a>
 
   <header class="topbar">
-    <div class="brand">
+    <button type="button" id="brand-home" class="brand" aria-label="AgentForge Workspace">
       <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4 18 9 6l5 12"/><path d="M6 14h6"/><path d="M15 12h5"/><path d="M17.5 9.5v5"/>
         </svg>
       </span>
       <span class="brand-text">
         <strong>AgentForge</strong>
-        <small>agent task console</small>
       </span>
-    </div>
+    </button>
 
     <div id="user-bar" class="user-bar" hidden>
-      <span class="user-pill" id="user-identity">—</span>
-      <button type="button" class="credit-badge" id="credit-badge" title="View credit ledger & API keys">
-        <span class="credit-pulse" aria-hidden="true"></span>
-        <strong id="credit-count">—</strong>
-        <span id="credit-label">credits</span>
-      </button>
-      <div class="mode-switch" role="group" aria-label="Console view">
-        <button type="button" class="btn ghost small mode-btn" id="mode-workspace-btn" aria-pressed="true">Workspace</button>
-        <button type="button" class="btn ghost small mode-btn" id="mode-jobs-btn" aria-pressed="false">Jobs</button>
+      <nav class="top-nav-links" aria-label="Primary navigation">
+        <button type="button" class="nav-link" id="mode-workspace-btn" aria-pressed="true">Workspace</button>
+        <button type="button" class="nav-link" id="mode-jobs-btn" aria-pressed="false">Jobs</button>
+        <button type="button" class="nav-link" id="admin-btn" aria-pressed="false" hidden>Admin</button>
+      </nav>
+
+      <div class="top-nav-right">
+        <button type="button" class="credit-badge" id="credit-badge" title="View credit ledger & API keys">
+          <span class="credit-pulse" aria-hidden="true"></span>
+          <strong id="credit-count">—</strong>
+          <span id="credit-label">credits</span>
+        </button>
+
+        <div class="account-menu">
+          <button type="button" class="account-trigger" id="account-menu-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="account-dropdown">
+            <span class="user-avatar" id="user-avatar" aria-hidden="true">?</span>
+            <span class="user-name-short" id="user-name-short">Account</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+          <div id="account-dropdown" class="account-dropdown" role="menu" hidden>
+            <div class="account-dropdown-head">
+              <strong id="user-identity">—</strong>
+              <span class="badge-pill" id="user-role-badge">user</span>
+            </div>
+            <div class="account-dropdown-sep" role="separator"></div>
+            <button type="button" class="account-dropdown-item" id="keys-btn" role="menuitem">API Keys</button>
+            <button type="button" class="account-dropdown-item" id="ledger-menu-btn" role="menuitem">Credit Ledger</button>
+            <div class="account-dropdown-sep" role="separator"></div>
+            <button type="button" class="account-dropdown-item is-danger" id="logout-btn" role="menuitem">Sign out</button>
+          </div>
+        </div>
+
+        <button type="button" class="nav-drawer-btn" id="nav-drawer-btn" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
+          </svg>
+        </button>
       </div>
-      <button type="button" class="btn ghost small" id="admin-btn" hidden>Admin</button>
-      <button type="button" class="btn ghost small" id="keys-btn">API Keys</button>
-      <button type="button" class="btn ghost small" id="logout-btn">Sign out</button>
     </div>
   </header>
+
+  <nav id="mobile-drawer" class="mobile-drawer" aria-label="Mobile navigation" hidden>
+    <div class="mobile-drawer-section">
+      <button type="button" class="mobile-drawer-link" data-drawer-mode="workspace" aria-pressed="true">Workspace</button>
+      <button type="button" class="mobile-drawer-link" data-drawer-mode="jobs" aria-pressed="false">Jobs</button>
+      <button type="button" class="mobile-drawer-link" id="drawer-admin-btn" aria-pressed="false" hidden>Admin</button>
+    </div>
+    <div class="mobile-drawer-sep" role="separator"></div>
+    <div class="mobile-drawer-meta">
+      <span id="drawer-identity">—</span>
+    </div>
+    <div class="mobile-drawer-section">
+      <button type="button" class="mobile-drawer-link" id="drawer-keys-btn">API Keys</button>
+      <button type="button" class="mobile-drawer-link" id="drawer-ledger-btn">Credit Ledger</button>
+      <button type="button" class="mobile-drawer-link is-danger" id="drawer-logout-btn">Sign out</button>
+    </div>
+  </nav>
 
   <div id="boot-loader" class="boot-loader" role="status" aria-live="polite">
     <span class="boot-spinner" aria-hidden="true"></span>

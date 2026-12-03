@@ -495,6 +495,23 @@
     box.scrollTop = box.scrollHeight;
   }
 
+  function toolTimelineStage(toolName) {
+    const n = String(toolName || '').toLowerCase();
+    if (n === 'read_file' || n === 'list_files') {
+      return { cls: 'tl-read', label: n === 'list_files' ? 'List' : 'Read' };
+    }
+    if (n === 'write_file' || n === 'edit_file' || n === 'delete_file') {
+      return { cls: 'tl-edit', label: n === 'delete_file' ? 'Delete' : 'Edit' };
+    }
+    if (n === 'search_files' || n === 'grep') {
+      return { cls: 'tl-grep', label: 'Grep' };
+    }
+    if (n === 'bash') {
+      return { cls: 'tl-grep', label: 'Bash' };
+    }
+    return { cls: 'tl-thinking', label: toolName || 'Tool' };
+  }
+
   function renderMessageCard(msg, evs, isLast = false) {
     const isUser = msg.role === 'user';
     const card = af().h('article', {
@@ -514,8 +531,12 @@
       for (const ev of evs) {
         const p = ev.payload || {};
         if (ev.kind === 'tool_call') {
+          const stage = toolTimelineStage(p.toolName);
           const det = af().h('details', { class: 'tool-card is-running' },
-            af().h('summary', {}, af().h('strong', { text: p.toolName || 'tool' }), af().h('span', { text: p.input ? p.input.slice(0, 80) : '' })),
+            af().h('summary', {},
+              af().h('span', { class: `tl-pill ${stage.cls}`, text: stage.label }),
+              af().h('span', { class: 'tool-summary-arg', text: p.input ? p.input.slice(0, 80) : '' }),
+              af().h('span', { class: 'tl-pill tl-running', 'data-tool-status': 'true', text: 'Running' })),
             af().h('pre', { class: 'tool-body', text: `Input:\n${p.input || '{}'}` }));
           toolCards.set(p.toolCallId, det);
           card.append(det);
@@ -523,6 +544,11 @@
           const det = toolCards.get(p.toolCallId);
           if (det) {
             det.className = `tool-card ${p.isError ? 'is-error' : 'is-ok'}`;
+            const statusPill = det.querySelector('[data-tool-status]');
+            if (statusPill) {
+              statusPill.className = `tl-pill ${p.isError ? 'tl-error' : 'tl-done'}`;
+              statusPill.textContent = p.isError ? 'Error' : 'Done';
+            }
             const body = det.querySelector('.tool-body');
             body.textContent += `\n\nOutput:\n${p.output || ''}`;
           }
@@ -596,14 +622,22 @@
     const wrap = af().h('div', { class: 'ws-live-wrap' });
     if (live.thinking) {
       wrap.append(af().h('details', { class: 'thinking-card' },
-        af().h('summary', {}, 'Thinking…'),
+        af().h('summary', {},
+          af().h('span', { class: 'tl-pill tl-thinking', text: 'Thinking' }),
+          af().h('span', { class: 'tool-summary-arg', text: 'Reasoning trace' })),
         af().h('pre', { class: 'thinking-body', text: live.thinking })));
     }
     for (const tc of live.tools.values()) {
+      const stage = toolTimelineStage(tc.name);
       const cls = tc.done ? (tc.isError ? 'is-error' : 'is-ok') : 'is-running';
+      const statusCls = tc.done ? (tc.isError ? 'tl-error' : 'tl-done') : 'tl-running';
+      const statusText = tc.done ? (tc.isError ? 'Error' : 'Done') : 'Running';
       const content = tc.done ? `Input:\n${tc.input}\n\nOutput:\n${tc.output}` : `Input:\n${tc.input}`;
       wrap.append(af().h('details', { class: `tool-card ${cls}` },
-        af().h('summary', {}, af().h('strong', { text: tc.name }), af().h('span', { text: tc.done ? (tc.isError ? 'failed' : 'ok') : 'running…' })),
+        af().h('summary', {},
+          af().h('span', { class: `tl-pill ${stage.cls}`, text: stage.label }),
+          af().h('span', { class: 'tool-summary-arg', text: tc.input ? tc.input.slice(0, 80) : '' }),
+          af().h('span', { class: `tl-pill ${statusCls}`, text: statusText })),
         af().h('pre', { class: 'tool-body', text: content })));
     }
     if (live.text) {

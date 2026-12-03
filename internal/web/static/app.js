@@ -145,13 +145,61 @@
     });
   }
 
+  function closeAccountDropdown() {
+    const dd = $('#account-dropdown');
+    const btn = $('#account-menu-btn');
+    if (dd) dd.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleAccountDropdown() {
+    const dd = $('#account-dropdown');
+    const btn = $('#account-menu-btn');
+    if (!dd || !btn) return;
+    const open = dd.hidden;
+    dd.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) closeMobileDrawer();
+  }
+
+  function closeMobileDrawer() {
+    const drawer = $('#mobile-drawer');
+    const btn = $('#nav-drawer-btn');
+    if (drawer) drawer.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleMobileDrawer() {
+    const drawer = $('#mobile-drawer');
+    const btn = $('#nav-drawer-btn');
+    if (!drawer || !btn) return;
+    const open = drawer.hidden;
+    drawer.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) closeAccountDropdown();
+  }
+
+  function syncNavActiveState() {
+    const adminActive = !!state.adminOpen;
+    const wsActive = !adminActive && state.mode === 'workspace';
+    const jobsActive = !adminActive && state.mode === 'jobs';
+
+    const setPressed = (el, active) => {
+      if (el) el.setAttribute('aria-pressed', active ? 'true' : 'false');
+    };
+    setPressed($('#mode-workspace-btn'), wsActive);
+    setPressed($('#mode-jobs-btn'), jobsActive);
+    setPressed($('#admin-btn'), adminActive);
+    setPressed($('[data-drawer-mode="workspace"]'), wsActive);
+    setPressed($('[data-drawer-mode="jobs"]'), jobsActive);
+    setPressed($('#drawer-admin-btn'), adminActive);
+  }
+
   function setConsoleMode(mode) {
     if (mode !== 'workspace' && mode !== 'jobs') mode = 'workspace';
     state.mode = mode;
-    const wsBtn = $('#mode-workspace-btn');
-    const jobsBtn = $('#mode-jobs-btn');
-    if (wsBtn) wsBtn.setAttribute('aria-pressed', mode === 'workspace' ? 'true' : 'false');
-    if (jobsBtn) jobsBtn.setAttribute('aria-pressed', mode === 'jobs' ? 'true' : 'false');
+    syncNavActiveState();
+    closeMobileDrawer();
     if (!state.user || state.adminOpen) return;
     $('#workspace-view').hidden = mode !== 'workspace';
     $('#main').hidden = mode !== 'jobs';
@@ -160,6 +208,8 @@
   function enterLoggedOut() {
     hideBootLoader();
     closeStream();
+    closeAccountDropdown();
+    closeMobileDrawer();
     state.user = null;
     state.adminOpen = false;
     state.jobs = [];
@@ -170,6 +220,8 @@
     document.body.classList.remove('modal-open');
     $('#user-bar').hidden = true;
     $('#admin-btn').hidden = true;
+    const drawerAdminBtn = $('#drawer-admin-btn');
+    if (drawerAdminBtn) drawerAdminBtn.hidden = true;
     $('#admin-view').hidden = true;
     $('#workspace-view').hidden = true;
     $('#main').hidden = true;
@@ -184,14 +236,27 @@
     state.user = user;
     $('#auth-view').hidden = true;
     $('#user-bar').hidden = false;
-    $('#admin-btn').hidden = user.role !== 'admin';
-    $('#admin-btn').setAttribute('aria-pressed', state.adminOpen ? 'true' : 'false');
+    const isAdmin = user.role === 'admin';
+    $('#admin-btn').hidden = !isAdmin;
+    const drawerAdminBtn = $('#drawer-admin-btn');
+    if (drawerAdminBtn) drawerAdminBtn.hidden = !isAdmin;
     $('#admin-view').hidden = !state.adminOpen;
     setConsoleMode(state.mode);
-    $('#user-identity').textContent = user.email || user.name || 'Signed in';
+    const fullIdentity = user.email || user.name || 'Signed in';
+    $('#user-identity').textContent = fullIdentity;
+    const drawerIdentity = $('#drawer-identity');
+    if (drawerIdentity) drawerIdentity.textContent = fullIdentity;
+    const shortName = user.name || (user.email ? user.email.split('@')[0] : 'Account');
+    const nameShortEl = $('#user-name-short');
+    if (nameShortEl) nameShortEl.textContent = shortName;
+    const avatarEl = $('#user-avatar');
+    if (avatarEl) avatarEl.textContent = (shortName || 'U').trim().charAt(0).toUpperCase() || 'U';
+    const roleBadgeEl = $('#user-role-badge');
+    if (roleBadgeEl) roleBadgeEl.textContent = user.role || 'user';
     setCredits(user.credits);
     const storageLabel = user.storageBackend ? ` · storage ${user.storageBackend}` : '';
     $('#jobs-tenant').textContent = `atespace ${user.atespace || 'default'}${storageLabel}`;
+    syncNavActiveState();
     if (firstLogin && window.AFWorkspace) window.AFWorkspace.onLogin(user);
   }
 
@@ -1071,7 +1136,8 @@
   function setAdminView(open) {
     if (!state.user || state.user.role !== 'admin') open = false;
     state.adminOpen = open;
-    $('#admin-btn').setAttribute('aria-pressed', open ? 'true' : 'false');
+    syncNavActiveState();
+    closeMobileDrawer();
     $('#admin-view').hidden = !open;
     if (open) {
       $('#workspace-view').hidden = true;
@@ -1274,7 +1340,23 @@
     $('#tab-login').addEventListener('click', () => setAuthMode('login'));
     $('#tab-register').addEventListener('click', () => setAuthMode('register'));
     $('#auth-form').addEventListener('submit', handleAuthSubmit);
-    $('#logout-btn').addEventListener('click', logout);
+    $('#brand-home').addEventListener('click', () => {
+      if (!state.user) return;
+      if (state.adminOpen) setAdminView(false);
+      setConsoleMode('workspace');
+    });
+    $('#account-menu-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleAccountDropdown();
+    });
+    $('#nav-drawer-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleMobileDrawer();
+    });
+    $('#logout-btn').addEventListener('click', () => {
+      closeAccountDropdown();
+      logout();
+    });
     $('#admin-btn').addEventListener('click', () => setAdminView(!state.adminOpen));
     $('#admin-back-btn').addEventListener('click', () => setAdminView(false));
     $('#admin-refresh-btn').addEventListener('click', refreshAdmin);
@@ -1291,8 +1373,34 @@
       setConsoleMode('jobs');
     });
     $$('#admin-job-filters button').forEach((b) => b.addEventListener('click', () => loadAdminJobs(b.dataset.status)));
-    $('#keys-btn').addEventListener('click', () => openAccountModal('keys'));
+    $('#keys-btn').addEventListener('click', () => {
+      closeAccountDropdown();
+      openAccountModal('keys');
+    });
+    $('#ledger-menu-btn').addEventListener('click', () => {
+      closeAccountDropdown();
+      openAccountModal('ledger');
+    });
     $('#credit-badge').addEventListener('click', () => openAccountModal('ledger'));
+    $$('[data-drawer-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (state.adminOpen) setAdminView(false);
+        setConsoleMode(btn.dataset.drawerMode);
+      });
+    });
+    $('#drawer-admin-btn').addEventListener('click', () => setAdminView(!state.adminOpen));
+    $('#drawer-keys-btn').addEventListener('click', () => {
+      closeMobileDrawer();
+      openAccountModal('keys');
+    });
+    $('#drawer-ledger-btn').addEventListener('click', () => {
+      closeMobileDrawer();
+      openAccountModal('ledger');
+    });
+    $('#drawer-logout-btn').addEventListener('click', () => {
+      closeMobileDrawer();
+      logout();
+    });
     $('#modal-close').addEventListener('click', closeAccountModal);
     $('#modal-tab-keys').addEventListener('click', () => switchModalTab('keys'));
     $('#modal-tab-ledger').addEventListener('click', () => switchModalTab('ledger'));
@@ -1310,8 +1418,22 @@
     $('#account-modal').addEventListener('click', (e) => {
       if (e.target === $('#account-modal')) closeAccountModal();
     });
+    document.addEventListener('click', (e) => {
+      const dd = $('#account-dropdown');
+      const menu = $('.account-menu');
+      if (dd && !dd.hidden && menu && !menu.contains(e.target)) closeAccountDropdown();
+      const drawer = $('#mobile-drawer');
+      const drawerBtn = $('#nav-drawer-btn');
+      if (drawer && !drawer.hidden && !drawer.contains(e.target) && (!drawerBtn || !drawerBtn.contains(e.target))) {
+        closeMobileDrawer();
+      }
+    });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !$('#account-modal').hidden) closeAccountModal();
+      if (e.key === 'Escape') {
+        closeAccountDropdown();
+        closeMobileDrawer();
+        if (!$('#account-modal').hidden) closeAccountModal();
+      }
     });
     $$('#mobile-nav .mobile-nav-btn').forEach((btn) => {
       btn.addEventListener('click', () => setMobileTab(btn.dataset.mobileTab));
