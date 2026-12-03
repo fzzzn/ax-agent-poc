@@ -536,6 +536,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, user auth.
 	flusher.Flush()
 
 	last := ""
+	idleTicks := 0
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -543,12 +544,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, user auth.
 		if !ok {
 			return
 		}
+		sent := false
 		if raw, err := json.Marshal(job); err == nil {
 			snapshot := string(raw)
 			if snapshot != last {
 				last = snapshot
 				fmt.Fprintf(w, "event: update\ndata: %s\n\n", snapshot)
 				flusher.Flush()
+				sent = true
+			}
+		}
+		if sent {
+			idleTicks = 0
+		} else {
+			idleTicks++
+			if idleTicks >= 15 {
+				fmt.Fprint(w, ": keepalive\n\n")
+				flusher.Flush()
+				idleTicks = 0
 			}
 		}
 		if job.Status == jobs.StatusCompleted || job.Status == jobs.StatusFailed {

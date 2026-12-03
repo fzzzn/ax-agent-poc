@@ -45,7 +45,7 @@ type Runner interface {
 
 // ompScript waits for workspace seeding when AF_SEED=1, extracts the seed into /workspace,
 // runs the agent in /workspace, tees its log, and records the exit code for polling.
-const ompScript = `mkdir -p /workspace/.ax; if [ "${AF_SEED:-0}" = "1" ]; then i=0; while [ ! -f /tmp/af-seed/seed.ready ]; do i=$((i+1)); [ "$i" -gt 600 ] && exit 1; sleep 0.2; done; base64 -d /tmp/af-seed/seed.b64 | tar -C /workspace -xzf - || exit 1; rm -f /tmp/af-seed/seed.b64 /tmp/af-seed/seed.ready; fi; cd /workspace; /workspace/.ax/bin/omp -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
+const ompScript = `mkdir -p /workspace/.ax; if [ "${AF_SEED:-0}" = "1" ]; then i=0; while [ ! -f /tmp/af-seed/seed.ready ]; do i=$((i+1)); [ "$i" -gt 600 ] && exit 1; sleep 0.2; done; base64 -d /tmp/af-seed/seed.b64 | tar -C /workspace -xzf - || exit 1; rm -f /tmp/af-seed/seed.b64 /tmp/af-seed/seed.ready; fi; cd /workspace; /workspace/.ax/bin/omp --mode json -p --no-session --model "$1" -- "$2" 2>&1 | tee /workspace/.ax/agent.log; rc=${PIPESTATUS[0]}; echo "$rc" > /workspace/.ax/done; exit "$rc"`
 
 // CLIRunner talks to the sandbox fleet through the ax binary.
 type CLIRunner struct {
@@ -333,17 +333,222 @@ func (c *CLIRunner) CheckDone(ctx context.Context, atespace, name string) (bool,
 	return true, code, nil
 }
 
-// ReadLogs returns the agent log captured inside the sandbox.
+// ReadLogs returns formatted agent log lines captured inside the sandbox.
 func (c *CLIRunner) ReadLogs(ctx context.Context, atespace, name string) ([]string, error) {
 	out, err := c.ssh(ctx, atespace, name, "cat /workspace/.ax/agent.log 2>/dev/null || true")
 	if err != nil {
 		return nil, err
 	}
-	out = strings.TrimRight(out, "\n")
-	if out == "" {
-		return nil, nil
+	return formatAgentLog(out), nil
+}
+
+type ompEvent struct {
+	Type                  string          `json:"type"`
+	AssistantMessageEvent *ompStreamEvent `json:"assistantMessageEvent"`
+	ToolName              string          `json:"toolName"`
+	Args                  map[string]any  `json:"args"`
+	Intent                string          `json:"intent"`
+	IsError               bool            `json:"isError"`
+	Result                *ompToolResult  `json:"result"`
+	Message               json.RawMessage `json:"message"`
+	Attempt               int             `json:"attempt"`
+	MaxAttempts           int             `json:"maxAttempts"`
+	ErrorMessage          string          `json:"errorMessage"`
+}
+
+type ompStreamEvent struct {
+	Type   string `json:"type"`
+	Delta  string `json:"delta"`
+	Reason string `json:"reason"`
+}
+
+type ompToolResult struct {
+	Content []ompContentBlock `json:"content"`
+}
+
+type ompMessage struct {
+	Role         string            `json:"role"`
+	Content      []ompContentBlock `json:"content"`
+	ErrorMessage string            `json:"errorMessage"`
+}
+
+type ompContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+// formatAgentLog parses omp --mode json JSONL output into concise live log lines,
+// falling back to verbatim lines for non-JSON output (e.g., stderr warnings).
+func formatAgentLog(raw string) []string {
+	var lines []string
+	var textBuf strings.Builder
+	hasStreamedText := false
+
+	flushText := func() {
+		if textBuf.Len() == 0 {
+			return
+		}
+		for _, l := range strings.Split(textBuf.String(), "\n") {
+			l = strings.TrimRight(l, "\r")
+			if strings.TrimSpace(l) != "" {
+				lines = append(lines, l)
+			}
+		}
+		textBuf.Reset()
 	}
-	return strings.Split(out, "\n"), nil
+
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "{") {
+			flushText()
+			lines = append(lines, line)
+			continue
+		}
+		var ev ompEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.Type == "" {
+			flushText()
+			lines = append(lines, line)
+			continue
+		}
+
+		switch ev.Type {
+		case "agent_start":
+			flushText()
+			lines = append(lines, "[agent] started")
+		case "message_update":
+			if ev.AssistantMessageEvent == nil {
+				continue
+			}
+			switch ev.AssistantMessageEvent.Type {
+			case "thinking_start":
+				flushText()
+				lines = append(lines, "[thinking] ...")
+			case "text_delta":
+				if ev.AssistantMessageEvent.Delta != "" {
+					textBuf.WriteString(ev.AssistantMessageEvent.Delta)
+					hasStreamedText = true
+				}
+			case "error":
+				flushText()
+				reason := strings.TrimSpace(ev.AssistantMessageEvent.Reason)
+				if reason == "" {
+					reason = "model error"
+				}
+				lines = append(lines, "[error] "+reason)
+			}
+		case "tool_execution_start":
+			flushText()
+			lines = append(lines, formatToolStart(ev.ToolName, ev.Args, ev.Intent))
+		case "tool_execution_end":
+			flushText()
+			if ev.IsError {
+				msg := firstResultLine(ev.Result, 140)
+				if msg != "" {
+					lines = append(lines, fmt.Sprintf("[tool] %s failed: %s", ev.ToolName, msg))
+				} else {
+					lines = append(lines, fmt.Sprintf("[tool] %s failed", ev.ToolName))
+				}
+			} else {
+				lines = append(lines, fmt.Sprintf("[tool] %s ok", ev.ToolName))
+			}
+		case "message_end":
+			flushText()
+			var msg ompMessage
+			if len(ev.Message) > 0 && json.Unmarshal(ev.Message, &msg) == nil && msg.Role == "assistant" {
+				if !hasStreamedText {
+					for _, blk := range msg.Content {
+						if blk.Type == "text" {
+							for _, l := range strings.Split(blk.Text, "\n") {
+								l = strings.TrimRight(l, "\r")
+								if strings.TrimSpace(l) != "" {
+									lines = append(lines, l)
+								}
+							}
+						}
+					}
+				}
+				if strings.TrimSpace(msg.ErrorMessage) != "" {
+					lines = append(lines, "[error] "+strings.TrimSpace(msg.ErrorMessage))
+				}
+				hasStreamedText = false
+			}
+		case "auto_retry_start":
+			flushText()
+			lines = append(lines, fmt.Sprintf("[retry %d/%d] %s", ev.Attempt, ev.MaxAttempts, strings.TrimSpace(ev.ErrorMessage)))
+		case "notice":
+			var msgText string
+			if len(ev.Message) > 0 && json.Unmarshal(ev.Message, &msgText) == nil && strings.TrimSpace(msgText) != "" {
+				flushText()
+				lines = append(lines, "[notice] "+strings.TrimSpace(msgText))
+			}
+		}
+	}
+	flushText()
+	if len(lines) == 0 {
+		return nil
+	}
+	return lines
+}
+
+func formatToolStart(name string, args map[string]any, intent string) string {
+	strArg := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	switch name {
+	case "write", "edit", "read":
+		if p := strArg("path", "file_path"); p != "" {
+			return fmt.Sprintf("[tool] %s %s", name, p)
+		}
+	case "bash":
+		if cmd := strArg("command"); cmd != "" {
+			cmd = strings.Join(strings.Fields(cmd), " ")
+			return fmt.Sprintf("[tool] bash: %s", truncateRunes(cmd, 120))
+		}
+	case "grep", "glob", "find":
+		if v := strArg("pattern", "query", "path"); v != "" {
+			return fmt.Sprintf("[tool] %s %s", name, truncateRunes(v, 100))
+		}
+	}
+	if strings.TrimSpace(intent) != "" {
+		return fmt.Sprintf("[tool] %s: %s", name, truncateRunes(strings.TrimSpace(intent), 120))
+	}
+	return fmt.Sprintf("[tool] %s", name)
+}
+
+func firstResultLine(res *ompToolResult, maxRunes int) string {
+	if res == nil {
+		return ""
+	}
+	for _, blk := range res.Content {
+		if blk.Type != "text" && blk.Type != "" {
+			continue
+		}
+		for _, l := range strings.Split(blk.Text, "\n") {
+			if s := strings.TrimSpace(l); s != "" {
+				return truncateRunes(s, maxRunes)
+			}
+		}
+	}
+	return ""
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max-1]) + "…"
 }
 
 func (c *CLIRunner) ssh(ctx context.Context, atespace, name, script string) (string, error) {
