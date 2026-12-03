@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/fzzzn/ax-agent-poc/internal/agents"
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
 	"github.com/fzzzn/ax-agent-poc/internal/llm"
 	"github.com/fzzzn/ax-agent-poc/internal/threads"
@@ -31,25 +32,35 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request, user
 		return
 	}
 	var req struct {
-		Title      string `json:"title"`
-		Engine     string `json:"engine"`
-		Model      string `json:"model"`
-		TemplateID string `json:"templateId"`
-		RepoURL    string `json:"repoUrl"`
+		Title       string `json:"title"`
+		Engine      string `json:"engine"`
+		Model       string `json:"model"`
+		AgentID     string `json:"agentId"`
+		AXWorkspace string `json:"axWorkspace"`
+		AXGateway   string `json:"axGateway"`
+		CPULimit    string `json:"cpuLimit"`
+		MemoryLimit string `json:"memoryLimit"`
+		TemplateID  string `json:"templateId"`
+		RepoURL     string `json:"repoUrl"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
 	th, err := s.cfg.Threads.Create(r.Context(), user.ID, threads.CreateInput{
-		Title:      req.Title,
-		Engine:     req.Engine,
-		Model:      req.Model,
-		TemplateID: req.TemplateID,
-		RepoURL:    req.RepoURL,
+		Title:       req.Title,
+		Engine:      req.Engine,
+		Model:       req.Model,
+		AgentID:     req.AgentID,
+		AXWorkspace: req.AXWorkspace,
+		AXGateway:   req.AXGateway,
+		CPULimit:    req.CPULimit,
+		MemoryLimit: req.MemoryLimit,
+		TemplateID:  req.TemplateID,
+		RepoURL:     req.RepoURL,
 	})
 	if err != nil {
-		if errors.Is(err, threads.ErrInvalidEngine) {
+		if errors.Is(err, threads.ErrInvalidEngine) || errors.Is(err, agents.ErrAgentNotFound) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

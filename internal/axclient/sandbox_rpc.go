@@ -15,10 +15,12 @@ import (
 
 // IdleTaskSpec describes a persistent checkpointable AX sandbox task.
 type IdleTaskSpec struct {
-	Name      string
-	AteSpace  string
-	Workspace string
-	Gateway   string
+	Name        string
+	AteSpace    string
+	Workspace   string
+	Gateway     string
+	CPULimit    string
+	MemoryLimit string
 }
 
 // ToolRPCRequest is sent to the in-sandbox Unix-socket runner.
@@ -249,6 +251,14 @@ while True:
 func idleTaskManifest(spec IdleTaskSpec, image string) ([]byte, error) {
 	b64 := base64.StdEncoding.EncodeToString([]byte(idleRunnerPy))
 	cmdScript := fmt.Sprintf("mkdir -p /workspace /tmp/af-sock && printf '%%s' '%s' | base64 -d > /tmp/af-sock/runner.py && exec python3 /tmp/af-sock/runner.py", b64)
+	cpuLim := strings.TrimSpace(spec.CPULimit)
+	if cpuLim == "" {
+		cpuLim = "1"
+	}
+	memLim := strings.TrimSpace(spec.MemoryLimit)
+	if memLim == "" {
+		memLim = "2Gi"
+	}
 	m := map[string]any{
 		"apiVersion": "ax.io/v1alpha1",
 		"kind":       "Task",
@@ -261,8 +271,8 @@ func idleTaskManifest(spec IdleTaskSpec, image string) ([]byte, error) {
 				"image": image,
 				"resources": map[string]any{
 					"limits": map[string]string{
-						"cpu":    "1",
-						"memory": "2Gi",
+						"cpu":    cpuLim,
+						"memory": memLim,
 					},
 				},
 			},

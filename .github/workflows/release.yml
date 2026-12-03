@@ -24,7 +24,7 @@ jobs:
         with:
           node-version: "22"
       - name: Check JS syntax
-        run: node --check internal/web/static/app.js && node --check internal/web/static/workspace.js
+        run: node --check internal/web/static/app.js && node --check internal/web/static/workspace.js && node --check internal/web/static/platform.js
       - name: Run Go tests
         run: go test -race -v ./...
 

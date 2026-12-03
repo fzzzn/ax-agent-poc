@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/fzzzn/ax-agent-poc/internal/agent"
+	"github.com/fzzzn/ax-agent-poc/internal/agents"
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
 	"github.com/fzzzn/ax-agent-poc/internal/axclient"
 	"github.com/fzzzn/ax-agent-poc/internal/db"
@@ -48,6 +49,11 @@ type Thread struct {
 	Model        string    `json:"model"`
 	TemplateID   string    `json:"templateId,omitempty"`
 	PersonaID    string    `json:"personaId,omitempty"`
+	AgentID      string    `json:"agentId,omitempty"`
+	AXWorkspace  string    `json:"axWorkspace,omitempty"`
+	AXGateway    string    `json:"axGateway,omitempty"`
+	CPULimit     string    `json:"cpuLimit,omitempty"`
+	MemoryLimit  string    `json:"memoryLimit,omitempty"`
 	RepoURL      string    `json:"repoUrl,omitempty"`
 	RepoBranch   string    `json:"repoBranch,omitempty"`
 	AXTaskName   string    `json:"axTaskName"`
@@ -97,6 +103,7 @@ type Config struct {
 	Storage          storage.Store
 	Sandbox          axclient.SandboxRunner
 	Registry         *llm.Registry
+	Agents           *agents.Manager
 	Builtin          agent.Engine
 	OMP              agent.Engine
 	Credits          jobs.CreditStore
@@ -198,30 +205,81 @@ func (m *Manager) Close() {
 
 // CreateThread creates a new persistent thread record.
 type CreateInput struct {
-	Title      string
-	Engine     string
-	Model      string
-	TemplateID string
-	RepoURL    string
+	Title       string
+	Engine      string
+	Model       string
+	AgentID     string
+	AXWorkspace string
+	AXGateway   string
+	CPULimit    string
+	MemoryLimit string
+	TemplateID  string
+	RepoURL     string
 }
 
 func (m *Manager) Create(ctx context.Context, userID string, in CreateInput) (*Thread, error) {
 	engine := strings.ToLower(strings.TrimSpace(in.Engine))
+	model := strings.TrimSpace(in.Model)
+	axWorkspace := strings.TrimSpace(in.AXWorkspace)
+	axGateway := strings.TrimSpace(in.AXGateway)
+	cpuLimit := strings.TrimSpace(in.CPULimit)
+	memoryLimit := strings.TrimSpace(in.MemoryLimit)
+	agentID := strings.TrimSpace(in.AgentID)
+	title := strings.TrimSpace(in.Title)
+
+	if agentID != "" && m.cfg.Agents != nil {
+		ag, err := m.cfg.Agents.Get(ctx, userID, agentID)
+		if err != nil {
+			return nil, err
+		}
+		if engine == "" {
+			engine = ag.Engine
+		}
+		if model == "" {
+			model = ag.Model
+		}
+		if axWorkspace == "" {
+			axWorkspace = ag.AXWorkspace
+		}
+		if axGateway == "" {
+			axGateway = ag.AXGateway
+		}
+		if cpuLimit == "" {
+			cpuLimit = ag.CPULimit
+		}
+		if memoryLimit == "" {
+			memoryLimit = ag.MemoryLimit
+		}
+		if title == "" {
+			title = ag.Name
+		}
+	}
+
 	if engine == "" {
 		engine = "builtin"
 	}
 	if engine != "builtin" && engine != "omp" {
 		return nil, ErrInvalidEngine
 	}
-	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = "New Thread"
 	}
-	model := strings.TrimSpace(in.Model)
 	if model == "" && m.cfg.Registry != nil {
 		if def, err := m.cfg.Registry.DefaultModel(ctx); err == nil {
 			model = def
 		}
+	}
+	if axWorkspace == "" {
+		axWorkspace = m.cfg.DefaultWorkspace
+	}
+	if axGateway == "" {
+		axGateway = m.cfg.DefaultGateway
+	}
+	if cpuLimit == "" {
+		cpuLimit = "1"
+	}
+	if memoryLimit == "" {
+		memoryLimit = "2Gi"
 	}
 	id := "th-" + newHexID(8)
 	now := time.Now().UTC()
@@ -234,6 +292,11 @@ func (m *Manager) Create(ctx context.Context, userID string, in CreateInput) (*T
 		Engine:       engine,
 		Model:        model,
 		TemplateID:   strings.TrimSpace(in.TemplateID),
+		AgentID:      agentID,
+		AXWorkspace:  axWorkspace,
+		AXGateway:    axGateway,
+		CPULimit:     cpuLimit,
+		MemoryLimit:  memoryLimit,
 		RepoURL:      strings.TrimSpace(in.RepoURL),
 		AXTaskName:   id,
 		SandboxState: SandboxCold,
@@ -244,9 +307,9 @@ func (m *Manager) Create(ctx context.Context, userID string, in CreateInput) (*T
 
 	if _, err := m.db.ExecContext(
 		ctx,
-		m.db.Rebind(`INSERT INTO threads (id, user_id, title, engine, model, template_id, repo_url, ax_task_name, sandbox_state, dirty_sync, last_active_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`),
-		th.ID, th.UserID, th.Title, th.Engine, th.Model, th.TemplateID, th.RepoURL, th.AXTaskName, th.SandboxState, nowStr, nowStr, nowStr,
+		m.db.Rebind(`INSERT INTO threads (id, user_id, title, engine, model, template_id, agent_id, ax_workspace, ax_gateway, cpu_limit, memory_limit, repo_url, ax_task_name, sandbox_state, dirty_sync, last_active_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`),
+		th.ID, th.UserID, th.Title, th.Engine, th.Model, th.TemplateID, th.AgentID, th.AXWorkspace, th.AXGateway, th.CPULimit, th.MemoryLimit, th.RepoURL, th.AXTaskName, th.SandboxState, nowStr, nowStr, nowStr,
 	); err != nil {
 		return nil, fmt.Errorf("threads: insert: %w", err)
 	}
@@ -257,7 +320,7 @@ func (m *Manager) Create(ctx context.Context, userID string, in CreateInput) (*T
 func (m *Manager) Get(ctx context.Context, id string) (Thread, bool) {
 	row := m.db.QueryRowContext(
 		ctx,
-		m.db.Rebind(`SELECT id, user_id, title, engine, model, template_id, persona_id, repo_url, repo_branch, ax_task_name, sandbox_state, dirty_sync, last_active_at, share_enabled, created_at, updated_at
+		m.db.Rebind(`SELECT id, user_id, title, engine, model, template_id, persona_id, agent_id, ax_workspace, ax_gateway, cpu_limit, memory_limit, repo_url, repo_branch, ax_task_name, sandbox_state, dirty_sync, last_active_at, share_enabled, created_at, updated_at
 			FROM threads WHERE id = ?`),
 		id,
 	)
@@ -273,7 +336,7 @@ func (m *Manager) Get(ctx context.Context, id string) (Thread, bool) {
 func (m *Manager) List(ctx context.Context, userID string) []Thread {
 	rows, err := m.db.QueryContext(
 		ctx,
-		m.db.Rebind(`SELECT id, user_id, title, engine, model, template_id, persona_id, repo_url, repo_branch, ax_task_name, sandbox_state, dirty_sync, last_active_at, share_enabled, created_at, updated_at
+		m.db.Rebind(`SELECT id, user_id, title, engine, model, template_id, persona_id, agent_id, ax_workspace, ax_gateway, cpu_limit, memory_limit, repo_url, repo_branch, ax_task_name, sandbox_state, dirty_sync, last_active_at, share_enabled, created_at, updated_at
 			FROM threads WHERE user_id = ? ORDER BY updated_at DESC LIMIT 100`),
 		userID,
 	)
@@ -826,11 +889,21 @@ func (m *Manager) runTurnWorker(
 	if engineName == "omp" {
 		eng = m.cfg.OMP
 	}
+	var sysPrompt string
+	var allowedTools []string
+	if th.AgentID != "" && m.cfg.Agents != nil {
+		if ag, agErr := m.cfg.Agents.Get(ctx, userID, th.AgentID); agErr == nil {
+			sysPrompt = ag.SystemPrompt
+			allowedTools = ag.Tools
+		}
+	}
 	res, runErr := eng.RunTurn(ctx, m.cfg.Sandbox, agent.TurnRequest{
 		ThreadID:     th.ID,
 		AteSpace:     atespace,
 		TaskName:     th.AXTaskName,
 		Prompt:       userMsg.Content,
+		SystemPrompt: sysPrompt,
+		AllowedTools: allowedTools,
 		History:      history,
 		LLMClient:    llmClient,
 		Model:        resolvedModel,
@@ -937,14 +1010,24 @@ func (m *Manager) ensureSandboxRunning(ctx context.Context, atespace string, th 
 		running = m.listRunningThreadsLocked(ctx)
 	}
 
+	wsName := th.AXWorkspace
+	if wsName == "" {
+		wsName = m.cfg.DefaultWorkspace
+	}
+	gwName := th.AXGateway
+	if gwName == "" {
+		gwName = m.cfg.DefaultGateway
+	}
 	if th.SandboxState == SandboxSuspended {
 		if err := m.cfg.Sandbox.ResumeTask(ctx, atespace, th.AXTaskName); err != nil {
 			// If task no longer exists upstream, fall back to creating a fresh idle task and syncing files.
 			if err2 := m.cfg.Sandbox.EnsureIdleTask(ctx, axclient.IdleTaskSpec{
-				Name:      th.AXTaskName,
-				AteSpace:  atespace,
-				Workspace: m.cfg.DefaultWorkspace,
-				Gateway:   m.cfg.DefaultGateway,
+				Name:        th.AXTaskName,
+				AteSpace:    atespace,
+				Workspace:   wsName,
+				Gateway:     gwName,
+				CPULimit:    th.CPULimit,
+				MemoryLimit: th.MemoryLimit,
 			}); err2 != nil {
 				return err2
 			}
@@ -952,10 +1035,12 @@ func (m *Manager) ensureSandboxRunning(ctx context.Context, atespace string, th 
 		}
 	} else {
 		if err := m.cfg.Sandbox.EnsureIdleTask(ctx, axclient.IdleTaskSpec{
-			Name:      th.AXTaskName,
-			AteSpace:  atespace,
-			Workspace: m.cfg.DefaultWorkspace,
-			Gateway:   m.cfg.DefaultGateway,
+			Name:        th.AXTaskName,
+			AteSpace:    atespace,
+			Workspace:   wsName,
+			Gateway:     gwName,
+			CPULimit:    th.CPULimit,
+			MemoryLimit: th.MemoryLimit,
 		}); err != nil {
 			return err
 		}
@@ -1002,7 +1087,7 @@ func (m *Manager) suspendLocked(ctx context.Context, atespace string, th *Thread
 func (m *Manager) listRunningThreadsLocked(ctx context.Context) []Thread {
 	rows, err := m.db.QueryContext(
 		ctx,
-		m.db.Rebind(`SELECT id, user_id, title, engine, model, template_id, persona_id, repo_url, repo_branch, ax_task_name, sandbox_state, dirty_sync, last_active_at, share_enabled, created_at, updated_at
+		m.db.Rebind(`SELECT id, user_id, title, engine, model, template_id, persona_id, agent_id, ax_workspace, ax_gateway, cpu_limit, memory_limit, repo_url, repo_branch, ax_task_name, sandbox_state, dirty_sync, last_active_at, share_enabled, created_at, updated_at
 			FROM threads WHERE sandbox_state = ? ORDER BY last_active_at ASC`),
 		SandboxRunning,
 	)
@@ -1124,6 +1209,7 @@ func scanThread(r rowScanner) (Thread, error) {
 	var lastStr, createdStr, updatedStr string
 	err := r.Scan(
 		&th.ID, &th.UserID, &th.Title, &th.Engine, &th.Model, &th.TemplateID, &th.PersonaID,
+		&th.AgentID, &th.AXWorkspace, &th.AXGateway, &th.CPULimit, &th.MemoryLimit,
 		&th.RepoURL, &th.RepoBranch, &th.AXTaskName, &th.SandboxState, &dirtyInt,
 		&lastStr, &shareInt, &createdStr, &updatedStr,
 	)

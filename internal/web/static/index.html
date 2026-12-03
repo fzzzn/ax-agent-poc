@@ -39,7 +39,9 @@
 
     <div id="user-bar" class="user-bar" hidden>
       <nav class="top-nav-links" aria-label="Primary navigation">
+        <button type="button" class="nav-link" id="mode-agents-btn" aria-pressed="false">Agents</button>
         <button type="button" class="nav-link" id="mode-workspace-btn" aria-pressed="true">Workspace</button>
+        <button type="button" class="nav-link" id="mode-infra-btn" aria-pressed="false">Infrastructure</button>
         <button type="button" class="nav-link" id="mode-jobs-btn" aria-pressed="false">Jobs</button>
       </nav>
 
@@ -94,7 +96,9 @@
 
   <nav id="mobile-drawer" class="mobile-drawer" aria-label="Mobile navigation" hidden>
     <div class="mobile-drawer-section">
+      <button type="button" class="mobile-drawer-link" data-drawer-mode="agents" aria-pressed="false">Agents</button>
       <button type="button" class="mobile-drawer-link" data-drawer-mode="workspace" aria-pressed="true">Workspace</button>
+      <button type="button" class="mobile-drawer-link" data-drawer-mode="infra" aria-pressed="false">Infrastructure</button>
       <button type="button" class="mobile-drawer-link" data-drawer-mode="jobs" aria-pressed="false">Jobs</button>
     </div>
     <div class="mobile-drawer-sep" role="separator"></div>
@@ -183,6 +187,9 @@
       </div>
 
       <form id="ws-new-form" class="ws-new-form" hidden>
+        <select id="ws-new-agent" aria-label="Agent profile">
+          <option value="">(Custom session — no agent)</option>
+        </select>
         <input id="ws-new-title" type="text" placeholder="Thread title (optional)" maxlength="100">
         <div class="ws-new-row">
           <select id="ws-new-engine" aria-label="Engine">
@@ -207,6 +214,7 @@
       <header id="ws-chat-head" class="ws-chat-head">
         <div class="ws-chat-title-wrap">
           <h2 id="ws-chat-title">New Workspace</h2>
+          <span id="ws-agent-meta" class="ws-agent-meta" hidden></span>
           <button type="button" class="btn ghost small" id="ws-rename-btn" hidden>Rename</button>
         </div>
         <div class="ws-chat-controls">
@@ -259,6 +267,7 @@
       <div class="ws-wb-tabs" role="tablist">
         <button type="button" class="ws-wb-tab" id="wb-tab-files" role="tab" aria-selected="true">Files &amp; Editor</button>
         <button type="button" class="ws-wb-tab" id="wb-tab-preview" role="tab" aria-selected="false">Live Preview</button>
+        <button type="button" class="ws-wb-tab" id="wb-tab-runtime" role="tab" aria-selected="false">Sandbox &amp; Egress</button>
       </div>
 
       <div id="wb-files-pane" class="wb-pane">
@@ -313,7 +322,59 @@
           </div>
         </div>
       </div>
+
+      <div id="wb-runtime-pane" class="wb-pane" hidden>
+        <div class="wb-toolbar">
+          <span class="ws-muted-small">AX Actor, SPIFFE Identity &amp; Envoy Egress</span>
+          <button type="button" class="btn ghost small" id="wb-runtime-refresh">Refresh</button>
+        </div>
+        <div id="wb-runtime-body" class="wb-runtime-body">
+          <p class="ws-muted-small">Select or start a thread to inspect its gVisor Actor, SPIFFE identity, RustFS snapshot, and live Envoy egress audit.</p>
+        </div>
+      </div>
     </aside>
+  </section>
+
+  <section id="agents-view" class="platform-shell" hidden aria-labelledby="agents-title">
+    <div class="platform-head">
+      <div>
+        <span class="eyebrow">kagent Control Plane</span>
+        <h2 id="agents-title">Declarative Agents</h2>
+        <p class="panel-sub">Reusable agent definitions bound to AX Workspaces, Zero-Trust Gateways, tool policies, and gVisor limits.</p>
+      </div>
+      <div class="platform-head-actions">
+        <button type="button" class="btn ghost small" id="agents-refresh-btn">Refresh</button>
+        <button type="button" class="btn primary small" id="agent-new-btn">+ New Agent</button>
+      </div>
+    </div>
+    <div id="agents-grid" class="agents-grid"></div>
+  </section>
+
+  <section id="infra-view" class="platform-shell" hidden aria-labelledby="infra-title">
+    <div class="platform-head">
+      <div>
+        <span class="eyebrow">AX + Agent Substrate</span>
+        <h2 id="infra-title">Cluster Infrastructure</h2>
+        <p class="panel-sub">Manage AX Workspaces, Zero-Trust Gateways, Models, and inspect live gVisor WorkerPools &amp; Envoy egress.</p>
+      </div>
+      <div class="platform-head-actions">
+        <button type="button" class="btn ghost small" id="infra-refresh-btn">Refresh</button>
+      </div>
+    </div>
+
+    <div class="auth-tabs infra-tabs" role="tablist" aria-label="Infrastructure sections">
+      <button type="button" class="auth-tab" id="infra-tab-substrate" role="tab" aria-selected="true">Substrate</button>
+      <button type="button" class="auth-tab" id="infra-tab-workspaces" role="tab" aria-selected="false">Workspaces</button>
+      <button type="button" class="auth-tab" id="infra-tab-gateways" role="tab" aria-selected="false">Gateways</button>
+      <button type="button" class="auth-tab" id="infra-tab-models" role="tab" aria-selected="false">Models</button>
+      <button type="button" class="auth-tab" id="infra-tab-egress" role="tab" aria-selected="false">Egress Audit</button>
+    </div>
+
+    <div id="infra-pane-substrate" class="infra-pane"></div>
+    <div id="infra-pane-workspaces" class="infra-pane" hidden></div>
+    <div id="infra-pane-gateways" class="infra-pane" hidden></div>
+    <div id="infra-pane-models" class="infra-pane" hidden></div>
+    <div id="infra-pane-egress" class="infra-pane" hidden></div>
   </section>
 
   <main id="main" class="layout" data-mobile-tab="compose" hidden>
@@ -471,9 +532,93 @@
     </div>
   </div>
 
+  <div id="agent-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="agent-modal-title">
+    <div class="panel modal-card modal-wide">
+      <div class="modal-head">
+        <h2 id="agent-modal-title">New Agent</h2>
+        <button type="button" class="btn ghost small" id="agent-modal-close">Close</button>
+      </div>
+      <form id="agent-form" class="fields" style="margin-top:16px">
+        <input type="hidden" id="agent-edit-id">
+        <div class="agent-form-grid">
+          <div class="field">
+            <label for="agent-name">Name <span class="req">required</span></label>
+            <input id="agent-name" type="text" required maxlength="80" placeholder="e.g. Frontend Architect">
+          </div>
+          <div class="field">
+            <label for="agent-engine">Execution Engine</label>
+            <select id="agent-engine">
+              <option value="builtin">Builtin (Server Streaming)</option>
+              <option value="omp">AX Zero-Secret (OMP in gVisor)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="agent-model">Model</label>
+            <select id="agent-model"></select>
+          </div>
+          <div class="field">
+            <label for="agent-workspace">AX Workspace</label>
+            <select id="agent-workspace"></select>
+          </div>
+          <div class="field">
+            <label for="agent-gateway">AX Gateway (Egress)</label>
+            <select id="agent-gateway"></select>
+          </div>
+          <div class="field agent-res-pair">
+            <div>
+              <label for="agent-cpu">CPU Limit</label>
+              <input id="agent-cpu" type="text" value="1" placeholder="1">
+            </div>
+            <div>
+              <label for="agent-mem">Memory Limit</label>
+              <input id="agent-mem" type="text" value="2Gi" placeholder="2Gi">
+            </div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="agent-desc">Description</label>
+          <input id="agent-desc" type="text" maxlength="200" placeholder="What this agent specializes in">
+        </div>
+        <div class="field">
+          <label>Allowed Tools (Builtin Policy)</label>
+          <div class="tools-check-grid" id="agent-tools-grid">
+            <label class="prov-check"><input type="checkbox" value="bash" checked> <code>bash</code></label>
+            <label class="prov-check"><input type="checkbox" value="read_file" checked> <code>read_file</code></label>
+            <label class="prov-check"><input type="checkbox" value="write_file" checked> <code>write_file</code></label>
+            <label class="prov-check"><input type="checkbox" value="edit_file" checked> <code>edit_file</code></label>
+            <label class="prov-check"><input type="checkbox" value="list_files" checked> <code>list_files</code></label>
+            <label class="prov-check"><input type="checkbox" value="grep" checked> <code>grep</code></label>
+          </div>
+        </div>
+        <div class="field">
+          <label for="agent-prompt">System Prompt</label>
+          <textarea id="agent-prompt" rows="4" placeholder="Instructions and guardrails for this agent…"></textarea>
+        </div>
+        <div class="agent-modal-actions">
+          <button type="button" class="btn ghost" id="agent-modal-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="agent-save-btn">Save Agent</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="yaml-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="yaml-modal-title">
+    <div class="panel modal-card modal-wide">
+      <div class="modal-head">
+        <h2 id="yaml-modal-title">Resource YAML</h2>
+        <div class="admin-head-actions">
+          <button type="button" class="btn ghost small" id="yaml-copy-btn">Copy</button>
+          <button type="button" class="btn ghost small" id="yaml-modal-close">Close</button>
+        </div>
+      </div>
+      <pre id="yaml-modal-pre" class="yaml-pre"></pre>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="/static/app.js" defer></script>
   <script src="/static/workspace.js" defer></script>
+  <script src="/static/platform.js" defer></script>
 </body>
 </html>

@@ -14,6 +14,7 @@
     files: [],
     tree: [],
     models: [],
+    agents: [],
     defaultModel: '',
     search: '',
     wbTab: 'files',
@@ -358,6 +359,11 @@
     ws.tree = [];
     ws.liveMsg = null;
     $('#ws-chat-title').textContent = 'New Workspace';
+    const metaEl = $('#ws-agent-meta');
+    if (metaEl) {
+      metaEl.hidden = true;
+      metaEl.textContent = '';
+    }
     $('#ws-rename-btn').hidden = true;
     $('#ws-sandbox-toggle').hidden = true;
     $('#ws-download-link').hidden = true;
@@ -445,6 +451,19 @@
       ws.files = Array.isArray(data.files) ? data.files : [];
 
       $('#ws-chat-title').textContent = ws.selected.title || 'New Thread';
+      const metaEl = $('#ws-agent-meta');
+      if (metaEl) {
+        const parts = [];
+        if (ws.selected.axWorkspace) parts.push(`ws:${ws.selected.axWorkspace}`);
+        if (ws.selected.axGateway) parts.push(`gw:${ws.selected.axGateway}`);
+        if (ws.selected.engine === 'omp') parts.push('AX zero-secret');
+        if (parts.length > 0) {
+          metaEl.textContent = parts.join(' · ');
+          metaEl.hidden = false;
+        } else {
+          metaEl.hidden = true;
+        }
+      }
       $('#ws-rename-btn').hidden = false;
       $('#ws-engine-select').value = ws.selected.engine || 'builtin';
       if (ws.selected.model && ws.models.some((m) => m.id === ws.selected.model)) {
@@ -460,6 +479,7 @@
       renderMessages();
       await loadFiles();
       syncPreview();
+      if (ws.wbTab === 'runtime') loadRuntimePane();
       openThreadStream(id);
     } catch (err) {
       if (err.status !== 401) af().showToast(`Could not open thread: ${err.message}`, 'error');
@@ -920,9 +940,87 @@
     ws.wbTab = tab;
     $('#wb-tab-files').setAttribute('aria-selected', tab === 'files' ? 'true' : 'false');
     $('#wb-tab-preview').setAttribute('aria-selected', tab === 'preview' ? 'true' : 'false');
+    $('#wb-tab-runtime').setAttribute('aria-selected', tab === 'runtime' ? 'true' : 'false');
     $('#wb-files-pane').hidden = tab !== 'files';
     $('#wb-preview-pane').hidden = tab !== 'preview';
+    $('#wb-runtime-pane').hidden = tab !== 'runtime';
     if (tab === 'preview') syncPreview();
+    if (tab === 'runtime') loadRuntimePane();
+  }
+
+  function renderAgentOptions() {
+    const sel = $('#ws-new-agent');
+    if (!sel) return;
+    const prev = sel.value;
+    sel.replaceChildren(af().h('option', { value: '' }, '(Custom session — no agent)'));
+    for (const ag of ws.agents) {
+      const mode = ag.engine === 'omp' ? 'AX Zero-Secret' : 'Builtin';
+      sel.append(af().h('option', { value: ag.id }, `${ag.name} (${mode})`));
+    }
+    if (prev && ws.agents.some((a) => a.id === prev)) sel.value = prev;
+  }
+
+  async function loadAgentsForWorkspace() {
+    try {
+      const list = await af().api('/api/agents');
+      ws.agents = Array.isArray(list) ? list : [];
+      renderAgentOptions();
+    } catch (_) { /* ignore */ }
+  }
+
+  async function loadRuntimePane() {
+    const box = $('#wb-runtime-body');
+    if (!box) return;
+    if (!ws.selectedId) {
+      box.replaceChildren(af().h('p', { class: 'ws-muted-small', text: 'Select or start a thread to inspect its gVisor Actor, SPIFFE identity, RustFS snapshot, and live Envoy egress audit.' }));
+      return;
+    }
+    box.replaceChildren(af().h('p', { class: 'ws-muted-small', text: 'Loading AX + Substrate runtime…' }));
+    try {
+      const data = await af().api(`/api/threads/${encodeURIComponent(ws.selectedId)}/runtime`);
+      const th = data.thread || {};
+      const task = data.task || {};
+      const gw = data.gateway || {};
+      const ag = data.agent || null;
+      const egress = Array.isArray(data.egress) ? data.egress : [];
+
+      const cards = [];
+      cards.push(af().h('div', { class: 'rt-card' },
+        af().h('div', { class: 'rt-card-title', text: 'gVisor Actor & Substrate Identity' }),
+        af().h('dl', { class: 'rt-kv' },
+          af().h('dt', {}, 'Actor'), af().h('dd', { text: task.actor || th.axTaskName || '—' }),
+          af().h('dt', {}, 'State'), af().h('dd', { text: task.state || th.sandboxState || 'cold' }),
+          af().h('dt', {}, 'SPIFFE ID'), af().h('dd', { text: task.spiffeId || 'Not provisioned yet (cold)' }),
+          af().h('dt', {}, 'Workspace'), af().h('dd', { text: task.workspace || th.axWorkspace || 'default' }),
+          af().h('dt', {}, 'Snapshot'), af().h('dd', { text: task.snapshotTag || '—' }),
+          af().h('dt', {}, 'Resources'), af().h('dd', { text: `${task.cpuLimit || th.cpuLimit || '1'} CPU · ${task.memoryLimit || th.memoryLimit || '2Gi'} RAM` }),
+          ag ? af().h('dt', {}, 'Agent') : null,
+          ag ? af().h('dd', { text: `${ag.name} (${(ag.tools || []).join(', ')})` }) : null)));
+
+      const gwRules = Array.isArray(gw.egress) ? gw.egress : [];
+      cards.push(af().h('div', { class: 'rt-card' },
+        af().h('div', { class: 'rt-card-title', text: `AX Gateway Policy (${gw.name || th.axGateway || 'none'})` }),
+        gwRules.length
+          ? af().h('div', { class: 'rt-egress-list' }, ...gwRules.map((r) => {
+            const hasCred = Array.isArray(r.replaceHeaders) && r.replaceHeaders.length > 0;
+            return af().h('div', { class: 'rt-egress-row' },
+              af().h('span', { class: 'rt-egress-host', text: (r.hostnames || []).join(', ') }),
+              hasCred ? af().h('span', { class: 'cred-inject-badge', text: 'Envoy ate-secret://' }) : af().h('span', { class: 'tool-tag', text: 'HTTPS allow' }));
+          }))
+          : af().h('p', { class: 'ws-muted-small', text: 'No gateway egress rules loaded.' })));
+
+      cards.push(af().h('div', { class: 'rt-card' },
+        af().h('div', { class: 'rt-card-title', text: 'Live Envoy Egress Audit (atenet-egress)' }),
+        egress.length
+          ? af().h('div', { class: 'rt-egress-list' }, ...egress.slice(0, 15).map((e) => af().h('div', { class: 'rt-egress-row' },
+            af().h('span', { class: 'rt-egress-host', text: `${e.sni || e.authority || '—'} ${e.path || ''}`.trim() }),
+            af().h('span', { class: `egress-pill ${e.allowed ? 'allow' : 'deny'}`, text: `${e.status || e.flags || (e.allowed ? 'OK' : 'DENY')}` }))))
+          : af().h('p', { class: 'ws-muted-small', text: 'No recent Envoy egress events for this actor.' })));
+
+      box.replaceChildren(...cards);
+    } catch (err) {
+      box.replaceChildren(af().h('p', { class: 'form-error', text: err.message }));
+    }
   }
 
   async function loadAdminProviders() {
@@ -1008,18 +1106,28 @@
       $('#ws-new-form').hidden = !$('#ws-new-form').hidden;
     });
     $('#ws-new-cancel').addEventListener('click', () => { $('#ws-new-form').hidden = true; });
+    $('#ws-new-agent').addEventListener('change', (e) => {
+      const ag = ws.agents.find((a) => a.id === e.target.value);
+      if (!ag) return;
+      $('#ws-new-engine').value = ag.engine || 'builtin';
+      if (ag.model && ws.models.some((m) => m.id === ag.model)) {
+        $('#ws-new-model').value = ag.model;
+      }
+    });
     $('#ws-new-form').addEventListener('submit', async (ev) => {
       ev.preventDefault();
       try {
         const created = await af().api('/api/threads', {
           method: 'POST',
           body: JSON.stringify({
+            agentId: $('#ws-new-agent').value || '',
             title: $('#ws-new-title').value.trim(),
             engine: $('#ws-new-engine').value,
             model: $('#ws-new-model').value,
           }),
         });
         $('#ws-new-title').value = '';
+        $('#ws-new-agent').value = '';
         $('#ws-new-form').hidden = true;
         await loadThreads();
         await selectThread(created.id);
@@ -1077,6 +1185,8 @@
 
     $('#wb-tab-files').addEventListener('click', () => switchWorkbenchTab('files'));
     $('#wb-tab-preview').addEventListener('click', () => switchWorkbenchTab('preview'));
+    $('#wb-tab-runtime').addEventListener('click', () => switchWorkbenchTab('runtime'));
+    $('#wb-runtime-refresh').addEventListener('click', loadRuntimePane);
     $('#wb-refresh-files-btn').addEventListener('click', loadFiles);
     $('#wb-new-file-btn').addEventListener('click', () => {
       if (!ws.selectedId) return af().showToast('Select or create a thread first.', 'error');
@@ -1164,13 +1274,24 @@
   window.AFWorkspace = {
     onLogin() {
       loadModels();
+      loadAgentsForWorkspace();
       loadThreads({ selectFirst: true });
     },
     onLogout() {
       clearThreadSelection();
       ws.threads = [];
+      ws.agents = [];
       renderThreadList();
+      renderAgentOptions();
     },
+    loadThreads,
+    selectThread,
+    loadModels,
+    setAgents(list) {
+      ws.agents = Array.isArray(list) ? list : [];
+      renderAgentOptions();
+    },
+    getModels() { return ws.models; },
     loadAdminProviders,
   };
 

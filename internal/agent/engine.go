@@ -36,6 +36,7 @@ type TurnRequest struct {
 	TaskName     string
 	Prompt       string
 	SystemPrompt string
+	AllowedTools []string
 	History      []llm.Message
 	LLMClient    llm.Client
 	Model        string

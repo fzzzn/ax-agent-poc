@@ -25,11 +25,14 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/fzzzn/ax-agent-poc/internal/agents"
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
+	"github.com/fzzzn/ax-agent-poc/internal/axclient"
 	"github.com/fzzzn/ax-agent-poc/internal/db"
 	"github.com/fzzzn/ax-agent-poc/internal/jobs"
 	"github.com/fzzzn/ax-agent-poc/internal/llm"
 	"github.com/fzzzn/ax-agent-poc/internal/storage"
+	"github.com/fzzzn/ax-agent-poc/internal/substrate"
 	"github.com/fzzzn/ax-agent-poc/internal/threads"
 )
 
@@ -53,6 +56,10 @@ type ServerConfig struct {
 	Logger         *slog.Logger
 	Threads        *threads.Manager
 	LLM            *llm.Registry
+	Agents         *agents.Manager
+	AX             axclient.ControlPlane
+	Substrate      substrate.Inspector
+	DefaultAXImage string
 }
 
 // Server wires auth, jobs, storage, and DB into HTTP handlers.
@@ -185,6 +192,32 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /pt/{token}/{id}", s.handleSignedThreadPreview)
 	mux.HandleFunc("GET /pt/{token}/{id}/{filepath...}", s.handleSignedThreadPreview)
 	mux.HandleFunc("GET /threads/{id}/download", s.withUser(s.handleThreadDownload))
+
+	mux.HandleFunc("GET /api/agents", s.withUser(s.handleListAgents))
+	mux.HandleFunc("POST /api/agents", s.withUser(s.handleCreateAgent))
+	mux.HandleFunc("PATCH /api/agents/{id}", s.withUser(s.handleUpdateAgent))
+	mux.HandleFunc("DELETE /api/agents/{id}", s.withUser(s.handleDeleteAgent))
+
+	mux.HandleFunc("GET /api/ax/workspaces", s.withUser(s.handleListAXWorkspaces))
+	mux.HandleFunc("GET /api/ax/workspaces/{name}", s.withUser(s.handleGetAXWorkspace))
+	mux.HandleFunc("POST /api/ax/workspaces", s.withUser(s.handleApplyAXWorkspace))
+	mux.HandleFunc("DELETE /api/ax/workspaces/{name}", s.withUser(s.handleDeleteAXWorkspace))
+
+	mux.HandleFunc("GET /api/ax/gateways", s.withUser(s.handleListAXGateways))
+	mux.HandleFunc("GET /api/ax/gateways/{name}", s.withUser(s.handleGetAXGateway))
+	mux.HandleFunc("POST /api/ax/gateways", s.withUser(s.handleApplyAXGateway))
+	mux.HandleFunc("DELETE /api/ax/gateways/{name}", s.withUser(s.handleDeleteAXGateway))
+
+	mux.HandleFunc("GET /api/ax/models", s.withUser(s.handleListAXModels))
+	mux.HandleFunc("POST /api/ax/models", s.withUser(s.handleApplyAXModel))
+	mux.HandleFunc("DELETE /api/ax/models/{name}", s.withUser(s.handleDeleteAXModel))
+
+	mux.HandleFunc("GET /api/ax/tasks", s.withUser(s.handleListAXTasks))
+	mux.HandleFunc("GET /api/ax/tasks/{name}", s.withUser(s.handleGetAXTask))
+
+	mux.HandleFunc("GET /api/substrate/overview", s.withUser(s.handleSubstrateOverview))
+	mux.HandleFunc("GET /api/substrate/egress", s.withUser(s.handleSubstrateEgress))
+	mux.HandleFunc("GET /api/threads/{id}/runtime", s.withUser(s.handleThreadRuntime))
 
 	return s.withMiddleware(mux)
 }

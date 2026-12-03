@@ -112,6 +112,7 @@ func (e *BuiltinEngine) RunTurn(ctx context.Context, sb Sandbox, req TurnRequest
 	if sysPrompt == "" {
 		sysPrompt = defaultSystemPrompt
 	}
+	toolsToOffer, allowedSet := filterTools(req.AllowedTools)
 
 	convo := make([]llm.Message, 0, len(req.History)+8)
 	convo = append(convo, req.History...)
@@ -139,7 +140,7 @@ func (e *BuiltinEngine) RunTurn(ctx context.Context, sb Sandbox, req TurnRequest
 			Model:    req.Model,
 			System:   sysPrompt,
 			Messages: compacted,
-			Tools:    builtinTools,
+			Tools:    toolsToOffer,
 		}, func(ev llm.StreamEvent) {
 			switch ev.Type {
 			case "thinking_delta":
@@ -224,7 +225,14 @@ func (e *BuiltinEngine) RunTurn(ctx context.Context, sb Sandbox, req TurnRequest
 				return res, ctx.Err()
 			}
 
-			out, isErr := executeSandboxTool(ctx, sb, req.AteSpace, req.TaskName, tc)
+			var out string
+			var isErr bool
+			if !allowedSet[tc.Name] {
+				out = fmt.Sprintf("tool %s is not permitted by this agent's policy", tc.Name)
+				isErr = true
+			} else {
+				out, isErr = executeSandboxTool(ctx, sb, req.AteSpace, req.TaskName, tc)
+			}
 			toolMsg := llm.Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
@@ -370,6 +378,32 @@ func compactHistory(msgs []llm.Message, maxChars int) []llm.Message {
 		}
 	}
 	return out
+}
+
+func filterTools(allowed []string) ([]llm.ToolDef, map[string]bool) {
+	if len(allowed) == 0 {
+		set := make(map[string]bool, len(builtinTools))
+		for _, t := range builtinTools {
+			set[t.Name] = true
+		}
+		return builtinTools, set
+	}
+	set := make(map[string]bool, len(allowed))
+	for _, a := range allowed {
+		if name := strings.TrimSpace(a); name != "" {
+			set[name] = true
+		}
+	}
+	if len(set) == 0 {
+		return filterTools(nil)
+	}
+	out := make([]llm.ToolDef, 0, len(set))
+	for _, t := range builtinTools {
+		if set[t.Name] {
+			out = append(out, t)
+		}
+	}
+	return out, set
 }
 
 func truncateForEvent(s string, max int) string {

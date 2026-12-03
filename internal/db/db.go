@@ -245,6 +245,35 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_thread_events_thread_seq ON thread_events(thread_id, seq)`,
 		},
 	},
+	{
+		version: 3,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS agents (
+				id TEXT PRIMARY KEY,
+				user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+				slug TEXT NOT NULL,
+				name TEXT NOT NULL,
+				description TEXT NOT NULL DEFAULT '',
+				system_prompt TEXT NOT NULL DEFAULT '',
+				engine TEXT NOT NULL DEFAULT 'builtin',
+				model TEXT NOT NULL DEFAULT '',
+				ax_workspace TEXT NOT NULL DEFAULT '',
+				ax_gateway TEXT NOT NULL DEFAULT '',
+				tools_json TEXT NOT NULL DEFAULT '[]',
+				cpu_limit TEXT NOT NULL DEFAULT '1',
+				memory_limit TEXT NOT NULL DEFAULT '2Gi',
+				is_system INTEGER NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_agents_user ON agents(user_id)`,
+			`ALTER TABLE threads ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE threads ADD COLUMN ax_workspace TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE threads ADD COLUMN ax_gateway TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE threads ADD COLUMN cpu_limit TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE threads ADD COLUMN memory_limit TEXT NOT NULL DEFAULT ''`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations idempotently.

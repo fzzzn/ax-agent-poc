@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fzzzn/ax-agent-poc/internal/agents"
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
 	"github.com/fzzzn/ax-agent-poc/internal/axclient"
 	"github.com/fzzzn/ax-agent-poc/internal/crypto"
@@ -21,6 +22,7 @@ import (
 	"github.com/fzzzn/ax-agent-poc/internal/jobs"
 	"github.com/fzzzn/ax-agent-poc/internal/llm"
 	"github.com/fzzzn/ax-agent-poc/internal/storage"
+	"github.com/fzzzn/ax-agent-poc/internal/substrate"
 	"github.com/fzzzn/ax-agent-poc/internal/threads"
 	"github.com/fzzzn/ax-agent-poc/internal/web"
 )
@@ -136,11 +138,17 @@ func run(logger *slog.Logger) error {
 		DefaultModel: defaultModel,
 	})
 
+	agentsMgr := agents.NewManager(database)
+	if err := agentsMgr.EnsureDefaults(ctx, workspace, gateway, defaultModel); err != nil {
+		return fmt.Errorf("agents seed: %w", err)
+	}
+
 	threadMgr, err := threads.New(threads.Config{
 		DB:               database,
 		Storage:          store,
 		Sandbox:          runner,
 		Registry:         llmReg,
+		Agents:           agentsMgr,
 		Credits:          authSvc,
 		MaxConcurrent:    maxConcurrent,
 		IdleSuspendSec:   idleSuspendSec,
@@ -163,6 +171,10 @@ func run(logger *slog.Logger) error {
 		Logger:         logger,
 		Threads:        threadMgr,
 		LLM:            llmReg,
+		Agents:         agentsMgr,
+		AX:             runner,
+		Substrate:      substrate.NewInCluster(),
+		DefaultAXImage: image,
 	})
 
 	httpServer := &http.Server{

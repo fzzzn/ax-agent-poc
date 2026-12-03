@@ -205,28 +205,39 @@
 
   function syncNavActiveState() {
     const adminActive = !!state.adminOpen;
+    const agentsActive = !adminActive && state.mode === 'agents';
     const wsActive = !adminActive && state.mode === 'workspace';
+    const infraActive = !adminActive && state.mode === 'infra';
     const jobsActive = !adminActive && state.mode === 'jobs';
 
     const setPressed = (el, active) => {
       if (el) el.setAttribute('aria-pressed', active ? 'true' : 'false');
     };
+    setPressed($('#mode-agents-btn'), agentsActive);
     setPressed($('#mode-workspace-btn'), wsActive);
+    setPressed($('#mode-infra-btn'), infraActive);
     setPressed($('#mode-jobs-btn'), jobsActive);
     setPressed($('#admin-btn'), adminActive);
+    setPressed($('[data-drawer-mode="agents"]'), agentsActive);
     setPressed($('[data-drawer-mode="workspace"]'), wsActive);
+    setPressed($('[data-drawer-mode="infra"]'), infraActive);
     setPressed($('[data-drawer-mode="jobs"]'), jobsActive);
     setPressed($('#drawer-admin-btn'), adminActive);
   }
 
   function setConsoleMode(mode) {
-    if (mode !== 'workspace' && mode !== 'jobs') mode = 'workspace';
+    if (mode !== 'agents' && mode !== 'workspace' && mode !== 'infra' && mode !== 'jobs') mode = 'workspace';
     state.mode = mode;
     syncNavActiveState();
     closeMobileDrawer();
     if (!state.user || state.adminOpen) return;
+    $('#agents-view').hidden = mode !== 'agents';
     $('#workspace-view').hidden = mode !== 'workspace';
+    $('#infra-view').hidden = mode !== 'infra';
     $('#main').hidden = mode !== 'jobs';
+    if (window.AFPlatform && window.AFPlatform.onModeChange) {
+      window.AFPlatform.onModeChange(mode);
+    }
   }
 
   function enterLoggedOut() {
@@ -249,7 +260,9 @@
     const drawerBtn = $('#nav-drawer-btn');
     if (drawerBtn) drawerBtn.hidden = true;
     $('#admin-view').hidden = true;
+    $('#agents-view').hidden = true;
     $('#workspace-view').hidden = true;
+    $('#infra-view').hidden = true;
     $('#main').hidden = true;
     $('#account-modal').hidden = true;
     $('#auth-view').hidden = false;
@@ -286,6 +299,7 @@
     $('#jobs-tenant').textContent = `atespace ${user.atespace || 'default'}${storageLabel}`;
     syncNavActiveState();
     if (firstLogin && window.AFWorkspace) window.AFWorkspace.onLogin(user);
+    if (firstLogin && window.AFPlatform) window.AFPlatform.onLogin(user);
   }
 
   function setAuthMode(mode) {
@@ -1168,7 +1182,9 @@
     closeMobileDrawer();
     $('#admin-view').hidden = !open;
     if (open) {
+      $('#agents-view').hidden = true;
       $('#workspace-view').hidden = true;
+      $('#infra-view').hidden = true;
       $('#main').hidden = true;
       refreshAdmin();
     } else {
@@ -1398,9 +1414,17 @@
     $('#admin-tab-jobs').addEventListener('click', () => switchAdminTab('jobs'));
     $('#admin-tab-ledger').addEventListener('click', () => switchAdminTab('ledger'));
     $('#admin-tab-providers').addEventListener('click', () => switchAdminTab('providers'));
+    $('#mode-agents-btn').addEventListener('click', () => {
+      if (state.adminOpen) setAdminView(false);
+      setConsoleMode('agents');
+    });
     $('#mode-workspace-btn').addEventListener('click', () => {
       if (state.adminOpen) setAdminView(false);
       setConsoleMode('workspace');
+    });
+    $('#mode-infra-btn').addEventListener('click', () => {
+      if (state.adminOpen) setAdminView(false);
+      setConsoleMode('infra');
     });
     $('#mode-jobs-btn').addEventListener('click', () => {
       if (state.adminOpen) setAdminView(false);
@@ -1497,6 +1521,6 @@
     setInterval(pollActive, 15000);
   }
 
-  window.AF = { api, h, showToast, fmtDate, loadMe, previewSandboxAttr, state };
+  window.AF = { api, h, showToast, fmtDate, loadMe, previewSandboxAttr, setConsoleMode, setAdminView, state };
   init();
 })();
