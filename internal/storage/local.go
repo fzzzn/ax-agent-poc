@@ -191,6 +191,20 @@ func (s *LocalStore) WriteFile(_ context.Context, jobID, relPath string, data []
 	return nil
 }
 
+func (s *LocalStore) DeleteFile(_ context.Context, jobID, relPath string) error {
+	dst, _, err := s.resolve(jobID, relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(dst); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return nil
+}
+
 func (s *LocalStore) ListFiles(_ context.Context, jobID string) ([]string, error) {
 	jdir, err := s.jobDir(jobID)
 	if err != nil {

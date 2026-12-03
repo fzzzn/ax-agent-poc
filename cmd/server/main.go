@@ -16,9 +16,12 @@ import (
 
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
 	"github.com/fzzzn/ax-agent-poc/internal/axclient"
+	"github.com/fzzzn/ax-agent-poc/internal/crypto"
 	"github.com/fzzzn/ax-agent-poc/internal/db"
 	"github.com/fzzzn/ax-agent-poc/internal/jobs"
+	"github.com/fzzzn/ax-agent-poc/internal/llm"
 	"github.com/fzzzn/ax-agent-poc/internal/storage"
+	"github.com/fzzzn/ax-agent-poc/internal/threads"
 	"github.com/fzzzn/ax-agent-poc/internal/web"
 )
 
@@ -58,9 +61,11 @@ func run(logger *slog.Logger) error {
 
 	maxConcurrent := envInt("MAX_CONCURRENT_JOBS", 2)
 	timeout := time.Duration(envInt("JOB_TIMEOUT_SEC", 180)) * time.Second
-	workspace := env("AX_WORKSPACE", "omp-9router")
-	gateway := env("AX_GATEWAY", "nine-router")
-	model := env("AX_MODEL", "nine-router/deepseek-v4.1-flash-1017")
+	idleSuspendSec := envInt("IDLE_SUSPEND_SEC", 180)
+	maxToolSteps := envInt("MAX_TOOL_STEPS", 30)
+	workspace := env("AX_WORKSPACE", "default")
+	gateway := env("AX_GATEWAY", "default")
+	model := os.Getenv("AX_MODEL")
 	image := env("AX_RUNNER_IMAGE", "ghcr.io/google/ax/ax-runner@sha256:0937ebe5ad2d8db6bb25e88ded44d2d65de1b1bd8f0a9a97c6bb3787407d9947")
 
 	ctx := context.Background()
@@ -115,12 +120,47 @@ func run(logger *slog.Logger) error {
 	}
 	defer mgr.Close()
 
+	box, err := crypto.NewFromEnv(os.Getenv("ENCRYPTION_KEY"))
+	if err != nil {
+		return fmt.Errorf("encryption: %w", err)
+	}
+	envProviders, defaultModel, err := llm.LoadEnvProviders()
+	if err != nil {
+		return fmt.Errorf("llm: %w", err)
+	}
+	llmReg := llm.NewRegistry(llm.RegistryConfig{
+		DB:           database,
+		Box:          box,
+		EnvProviders: envProviders,
+		DefaultModel: defaultModel,
+	})
+
+	threadMgr, err := threads.New(threads.Config{
+		DB:               database,
+		Storage:          store,
+		Sandbox:          runner,
+		Registry:         llmReg,
+		Credits:          authSvc,
+		MaxConcurrent:    maxConcurrent,
+		IdleSuspendSec:   idleSuspendSec,
+		MaxToolSteps:     maxToolSteps,
+		DefaultWorkspace: workspace,
+		DefaultGateway:   gateway,
+		DefaultAXModel:   model,
+	})
+	if err != nil {
+		return fmt.Errorf("threads: %w", err)
+	}
+	defer threadMgr.Close()
+
 	srv := web.New(authSvc, ghOAuth, mgr, store, database, web.ServerConfig{
 		PublicURL:      publicURL,
 		CookieSecure:   cookieSecure,
 		TrustProxy:     trustProxy,
 		StorageBackend: storageBackend,
 		Logger:         logger,
+		Threads:        threadMgr,
+		LLM:            llmReg,
 	})
 
 	httpServer := &http.Server{

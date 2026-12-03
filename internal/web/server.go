@@ -28,7 +28,9 @@ import (
 	"github.com/fzzzn/ax-agent-poc/internal/auth"
 	"github.com/fzzzn/ax-agent-poc/internal/db"
 	"github.com/fzzzn/ax-agent-poc/internal/jobs"
+	"github.com/fzzzn/ax-agent-poc/internal/llm"
 	"github.com/fzzzn/ax-agent-poc/internal/storage"
+	"github.com/fzzzn/ax-agent-poc/internal/threads"
 )
 
 //go:embed static/*
@@ -48,6 +50,8 @@ type ServerConfig struct {
 	TrustProxy     bool
 	StorageBackend string
 	Logger         *slog.Logger
+	Threads        *threads.Manager
+	LLM            *llm.Registry
 }
 
 // Server wires auth, jobs, storage, and DB into HTTP handlers.
@@ -131,6 +135,36 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/admin/users/{id}", s.withAdmin(s.handleAdminUpdateUser))
 	mux.HandleFunc("GET /api/admin/jobs", s.withAdmin(s.handleAdminListJobs))
 	mux.HandleFunc("GET /api/admin/ledger", s.withAdmin(s.handleAdminLedger))
+
+	mux.HandleFunc("GET /api/models", s.withUser(s.handleListModels))
+	mux.HandleFunc("GET /api/admin/providers", s.withAdmin(s.handleAdminListProviders))
+	mux.HandleFunc("POST /api/admin/providers", s.withAdmin(s.handleAdminCreateProvider))
+	mux.HandleFunc("PATCH /api/admin/providers/{id}", s.withAdmin(s.handleAdminUpdateProvider))
+	mux.HandleFunc("DELETE /api/admin/providers/{id}", s.withAdmin(s.handleAdminDeleteProvider))
+	mux.HandleFunc("POST /api/admin/providers/{id}/test", s.withAdmin(s.handleAdminTestProvider))
+
+	mux.HandleFunc("GET /api/threads", s.withUser(s.handleListThreads))
+	mux.HandleFunc("POST /api/threads", s.withUser(s.handleCreateThread))
+	mux.HandleFunc("GET /api/threads/{id}", s.withUser(s.handleGetThread))
+	mux.HandleFunc("PATCH /api/threads/{id}", s.withUser(s.handleUpdateThread))
+	mux.HandleFunc("DELETE /api/threads/{id}", s.withUser(s.handleDeleteThread))
+	mux.HandleFunc("POST /api/threads/{id}/messages", s.withUser(s.handleSendThreadMessage))
+	mux.HandleFunc("GET /api/threads/{id}/events", s.withUser(s.handleThreadEvents))
+	mux.HandleFunc("POST /api/threads/{id}/wake", s.withUser(s.handleWakeThread))
+	mux.HandleFunc("POST /api/threads/{id}/suspend", s.withUser(s.handleSuspendThread))
+	mux.HandleFunc("POST /api/threads/{id}/cancel", s.withUser(s.handleCancelThread))
+
+	mux.HandleFunc("GET /api/threads/{id}/files", s.withUser(s.handleListThreadFiles))
+	mux.HandleFunc("GET /api/threads/{id}/files/{filepath...}", s.withUser(s.handleGetThreadFile))
+	mux.HandleFunc("PUT /api/threads/{id}/files/{filepath...}", s.withUser(s.handlePutThreadFile))
+	mux.HandleFunc("POST /api/threads/{id}/files/{filepath...}", s.withUser(s.handlePutThreadFile))
+	mux.HandleFunc("DELETE /api/threads/{id}/files/{filepath...}", s.withUser(s.handleDeleteThreadFile))
+	mux.HandleFunc("GET /threads/{id}/preview", s.withUser(s.handleThreadPreview))
+	mux.HandleFunc("GET /threads/{id}/preview/{filepath...}", s.withUser(s.handleThreadPreview))
+	mux.HandleFunc("GET /pt/{token}/{id}", s.handleSignedThreadPreview)
+	mux.HandleFunc("GET /pt/{token}/{id}/{filepath...}", s.handleSignedThreadPreview)
+	mux.HandleFunc("GET /threads/{id}/download", s.withUser(s.handleThreadDownload))
+
 	return s.withMiddleware(mux)
 }
 

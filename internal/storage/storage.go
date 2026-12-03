@@ -25,6 +25,7 @@ type Store interface {
 	DownloadDir(ctx context.Context, jobID, dstDir string) error
 	ReadFile(ctx context.Context, jobID, relPath string) ([]byte, error)
 	WriteFile(ctx context.Context, jobID, relPath string, data []byte) error
+	DeleteFile(ctx context.Context, jobID, relPath string) error
 	Exists(ctx context.Context, jobID, relPath string) (bool, error)
 	ListFiles(ctx context.Context, jobID string) ([]string, error)
 	WriteArchive(ctx context.Context, jobID string, w io.Writer) (int, error)

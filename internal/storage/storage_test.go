@@ -68,6 +68,15 @@ func TestLocalStoreLifecycle(t *testing.T) {
 	if err != nil || string(raw) != "<h1>v2</h1>" {
 		t.Fatalf("ReadFile = %q, %v", raw, err)
 	}
+	if err := store.WriteFile(ctx, "job-1", "temp.txt", []byte("bye")); err != nil {
+		t.Fatalf("WriteFile temp: %v", err)
+	}
+	if err := store.DeleteFile(ctx, "job-1", "temp.txt"); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if err := store.DeleteFile(ctx, "job-1", "temp.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteFile missing = %v, want ErrNotFound", err)
+	}
 
 	dst := t.TempDir()
 	if err := store.DownloadDir(ctx, "job-1", dst); err != nil {

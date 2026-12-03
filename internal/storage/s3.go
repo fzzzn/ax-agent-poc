@@ -221,6 +221,18 @@ func (s *S3Store) WriteFile(ctx context.Context, jobID, relPath string, data []b
 	return err
 }
 
+func (s *S3Store) DeleteFile(ctx context.Context, jobID, relPath string) error {
+	key, _, err := s.objectKey(jobID, relPath)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	})
+	return err
+}
+
 func (s *S3Store) ListFiles(ctx context.Context, jobID string) ([]string, error) {
 	jp, err := s.jobPrefix(jobID)
 	if err != nil {

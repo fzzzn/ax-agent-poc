@@ -180,6 +180,71 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_jobs_user_created ON jobs(user_id, created_at)`,
 		},
 	},
+	{
+		version: 2,
+		stmts: []string{
+			`CREATE TABLE IF NOT EXISTS llm_providers (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				base_url TEXT NOT NULL,
+				api_key_enc TEXT NOT NULL DEFAULT '',
+				models_json TEXT NOT NULL DEFAULT '[]',
+				enabled INTEGER NOT NULL DEFAULT 1,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS threads (
+				id TEXT PRIMARY KEY,
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				title TEXT NOT NULL DEFAULT '',
+				engine TEXT NOT NULL DEFAULT 'builtin',
+				model TEXT NOT NULL DEFAULT '',
+				template_id TEXT NOT NULL DEFAULT '',
+				persona_id TEXT NOT NULL DEFAULT '',
+				repo_url TEXT NOT NULL DEFAULT '',
+				repo_branch TEXT NOT NULL DEFAULT '',
+				ax_task_name TEXT NOT NULL DEFAULT '',
+				sandbox_state TEXT NOT NULL DEFAULT 'cold',
+				dirty_sync INTEGER NOT NULL DEFAULT 0,
+				last_active_at TEXT NOT NULL,
+				share_token TEXT UNIQUE,
+				share_enabled INTEGER NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_threads_user_updated ON threads(user_id, updated_at)`,
+			`CREATE TABLE IF NOT EXISTS thread_messages (
+				id TEXT PRIMARY KEY,
+				thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				role TEXT NOT NULL,
+				content TEXT NOT NULL DEFAULT '',
+				tool_calls_json TEXT NOT NULL DEFAULT '[]',
+				tool_call_id TEXT NOT NULL DEFAULT '',
+				status TEXT NOT NULL DEFAULT 'completed',
+				model TEXT NOT NULL DEFAULT '',
+				engine TEXT NOT NULL DEFAULT '',
+				input_tokens INTEGER NOT NULL DEFAULT 0,
+				output_tokens INTEGER NOT NULL DEFAULT 0,
+				credits_charged INTEGER NOT NULL DEFAULT 0,
+				duration_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+				error TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL,
+				finished_at TEXT
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_thread_messages_thread_created ON thread_messages(thread_id, created_at)`,
+			`CREATE TABLE IF NOT EXISTS thread_events (
+				id TEXT PRIMARY KEY,
+				thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				message_id TEXT NOT NULL REFERENCES thread_messages(id) ON DELETE CASCADE,
+				seq INTEGER NOT NULL,
+				kind TEXT NOT NULL,
+				payload_json TEXT NOT NULL DEFAULT '{}',
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_thread_events_thread_seq ON thread_events(thread_id, seq)`,
+		},
+	},
 }
 
 // Migrate applies all pending schema migrations idempotently.

@@ -29,6 +29,14 @@ func TestOpenMigrateAndRebind(t *testing.T) {
 		t.Fatal("expected foreign key error inserting orphan session")
 	}
 
+	// v2 tables must exist.
+	for _, tbl := range []string{"llm_providers", "threads", "thread_messages", "thread_events"} {
+		var name string
+		if err := d.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
+			t.Fatalf("missing v2 table %s: %v", tbl, err)
+		}
+	}
+
 	pg := &DB{Dialect: DialectPostgres}
 	got := pg.Rebind(`SELECT * FROM users WHERE email = ? AND status = '?' AND id = ?`)
 	want := `SELECT * FROM users WHERE email = $1 AND status = '?' AND id = $2`
