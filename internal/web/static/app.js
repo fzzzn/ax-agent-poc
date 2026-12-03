@@ -145,6 +145,30 @@
     });
   }
 
+  function currentTheme() {
+    return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  }
+
+  function applyTheme(theme, { persist = false } = {}) {
+    const t = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t;
+    const btn = $('#theme-toggle-btn');
+    if (btn) {
+      const isDark = t === 'dark';
+      const label = isDark ? 'Switch to light mode' : 'Switch to dark mode';
+      btn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+      btn.setAttribute('title', label);
+      btn.setAttribute('aria-label', label);
+    }
+    if (persist) {
+      try { localStorage.setItem('af_theme', t); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function initTheme() {
+    applyTheme(currentTheme());
+  }
+
   function closeAccountDropdown() {
     const dd = $('#account-dropdown');
     const btn = $('#account-menu-btn');
@@ -222,6 +246,8 @@
     $('#admin-btn').hidden = true;
     const drawerAdminBtn = $('#drawer-admin-btn');
     if (drawerAdminBtn) drawerAdminBtn.hidden = true;
+    const drawerBtn = $('#nav-drawer-btn');
+    if (drawerBtn) drawerBtn.hidden = true;
     $('#admin-view').hidden = true;
     $('#workspace-view').hidden = true;
     $('#main').hidden = true;
@@ -240,6 +266,8 @@
     $('#admin-btn').hidden = !isAdmin;
     const drawerAdminBtn = $('#drawer-admin-btn');
     if (drawerAdminBtn) drawerAdminBtn.hidden = !isAdmin;
+    const drawerBtn = $('#nav-drawer-btn');
+    if (drawerBtn) drawerBtn.hidden = false;
     $('#admin-view').hidden = !state.adminOpen;
     setConsoleMode(state.mode);
     const fullIdentity = user.email || user.name || 'Signed in';
@@ -1345,6 +1373,9 @@
       if (state.adminOpen) setAdminView(false);
       setConsoleMode('workspace');
     });
+    $('#theme-toggle-btn').addEventListener('click', () => {
+      applyTheme(currentTheme() === 'dark' ? 'light' : 'dark', { persist: true });
+    });
     $('#account-menu-btn').addEventListener('click', (e) => {
       e.stopPropagation();
       toggleAccountDropdown();
@@ -1357,7 +1388,10 @@
       closeAccountDropdown();
       logout();
     });
-    $('#admin-btn').addEventListener('click', () => setAdminView(!state.adminOpen));
+    $('#admin-btn').addEventListener('click', () => {
+      closeAccountDropdown();
+      setAdminView(!state.adminOpen);
+    });
     $('#admin-back-btn').addEventListener('click', () => setAdminView(false));
     $('#admin-refresh-btn').addEventListener('click', refreshAdmin);
     $('#admin-tab-users').addEventListener('click', () => switchAdminTab('users'));
@@ -1451,6 +1485,7 @@
 
   function init() {
     bindEvents();
+    initTheme();
     const params = new URLSearchParams(window.location.search);
     if (params.get('auth_error')) {
       $('#auth-error').textContent = `OAuth error: ${params.get('auth_error')}`;

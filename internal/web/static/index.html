@@ -3,8 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>AgentForge — Agent Task Console</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('af_theme');
+        if (t !== 'dark' && t !== 'light') {
+          t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.dataset.theme = t;
+      } catch (_) {}
+    })();
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
@@ -30,7 +41,6 @@
       <nav class="top-nav-links" aria-label="Primary navigation">
         <button type="button" class="nav-link" id="mode-workspace-btn" aria-pressed="true">Workspace</button>
         <button type="button" class="nav-link" id="mode-jobs-btn" aria-pressed="false">Jobs</button>
-        <button type="button" class="nav-link" id="admin-btn" aria-pressed="false" hidden>Admin</button>
       </nav>
 
       <div class="top-nav-right">
@@ -54,19 +64,31 @@
               <span class="badge-pill" id="user-role-badge">user</span>
             </div>
             <div class="account-dropdown-sep" role="separator"></div>
+            <button type="button" class="account-dropdown-item" id="admin-btn" role="menuitem" aria-pressed="false" hidden>Admin Dashboard</button>
             <button type="button" class="account-dropdown-item" id="keys-btn" role="menuitem">API Keys</button>
             <button type="button" class="account-dropdown-item" id="ledger-menu-btn" role="menuitem">Credit Ledger</button>
             <div class="account-dropdown-sep" role="separator"></div>
             <button type="button" class="account-dropdown-item is-danger" id="logout-btn" role="menuitem">Sign out</button>
           </div>
         </div>
-
-        <button type="button" class="nav-drawer-btn" id="nav-drawer-btn" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mobile-drawer">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
-          </svg>
-        </button>
       </div>
+    </div>
+
+    <div class="topbar-end">
+      <button type="button" class="theme-toggle-btn" id="theme-toggle-btn" title="Switch to dark mode" aria-label="Switch to dark mode" aria-pressed="false">
+        <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+        <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+        </svg>
+      </button>
+      <button type="button" class="nav-drawer-btn" id="nav-drawer-btn" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mobile-drawer" hidden>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
+        </svg>
+      </button>
     </div>
   </header>
 
@@ -74,13 +96,13 @@
     <div class="mobile-drawer-section">
       <button type="button" class="mobile-drawer-link" data-drawer-mode="workspace" aria-pressed="true">Workspace</button>
       <button type="button" class="mobile-drawer-link" data-drawer-mode="jobs" aria-pressed="false">Jobs</button>
-      <button type="button" class="mobile-drawer-link" id="drawer-admin-btn" aria-pressed="false" hidden>Admin</button>
     </div>
     <div class="mobile-drawer-sep" role="separator"></div>
     <div class="mobile-drawer-meta">
       <span id="drawer-identity">—</span>
     </div>
     <div class="mobile-drawer-section">
+      <button type="button" class="mobile-drawer-link" id="drawer-admin-btn" aria-pressed="false" hidden>Admin Dashboard</button>
       <button type="button" class="mobile-drawer-link" id="drawer-keys-btn">API Keys</button>
       <button type="button" class="mobile-drawer-link" id="drawer-ledger-btn">Credit Ledger</button>
       <button type="button" class="mobile-drawer-link is-danger" id="drawer-logout-btn">Sign out</button>
