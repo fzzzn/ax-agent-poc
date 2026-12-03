@@ -4,7 +4,9 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -14,9 +16,11 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,6 +38,7 @@ const (
 	sessionCookieName    = "af_session"
 	oauthStateCookieName = "af_oauth_state"
 	maxEditableBytes     = 2 << 20
+	previewTokenTTL      = time.Hour
 )
 
 // ServerConfig holds runtime HTTP and security settings.
@@ -47,15 +52,16 @@ type ServerConfig struct {
 
 // Server wires auth, jobs, storage, and DB into HTTP handlers.
 type Server struct {
-	auth        *auth.Service
-	github      *auth.GitHubOAuth
-	jobs        *jobs.Manager
-	storage     storage.Store
-	db          *db.DB
-	cfg         ServerConfig
-	staticFS    fs.FS
-	apiLimiter  *rateLimiter
-	authLimiter *rateLimiter
+	auth          *auth.Service
+	github        *auth.GitHubOAuth
+	jobs          *jobs.Manager
+	storage       storage.Store
+	db            *db.DB
+	cfg           ServerConfig
+	staticFS      fs.FS
+	apiLimiter    *rateLimiter
+	authLimiter   *rateLimiter
+	previewSecret []byte
 }
 
 // New builds the HTTP layer.
@@ -67,16 +73,21 @@ func New(authSvc *auth.Service, gh *auth.GitHubOAuth, mgr *jobs.Manager, store s
 	if cfg.StorageBackend == "" {
 		cfg.StorageBackend = "volume"
 	}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		panic("web: preview secret: " + err.Error())
+	}
 	return &Server{
-		auth:        authSvc,
-		github:      gh,
-		jobs:        mgr,
-		storage:     store,
-		db:          database,
-		cfg:         cfg,
-		staticFS:    sub,
-		apiLimiter:  newRateLimiter(120, 40),
-		authLimiter: newRateLimiter(10, 15),
+		auth:          authSvc,
+		github:        gh,
+		jobs:          mgr,
+		storage:       store,
+		db:            database,
+		cfg:           cfg,
+		staticFS:      sub,
+		apiLimiter:    newRateLimiter(120, 40),
+		authLimiter:   newRateLimiter(10, 15),
+		previewSecret: secret,
 	}
 }
 
@@ -110,6 +121,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/jobs/{id}/files/{filepath...}", s.withUser(s.handlePutFile))
 	mux.HandleFunc("GET /jobs/{id}/preview", s.withUser(s.handlePreview))
 	mux.HandleFunc("GET /jobs/{id}/preview/{filepath...}", s.withUser(s.handlePreview))
+	mux.HandleFunc("GET /p/{token}/{id}", s.handleSignedPreview)
+	mux.HandleFunc("GET /p/{token}/{id}/{filepath...}", s.handleSignedPreview)
 	mux.HandleFunc("GET /jobs/{id}/download", s.withUser(s.handleDownload))
 
 	mux.HandleFunc("GET /api/admin/stats", s.withAdmin(s.handleAdminStats))
@@ -575,6 +588,31 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, user auth.
 	}
 }
 
+func (s *Server) signPreviewToken(jobID string, exp time.Time) string {
+	expHex := strconv.FormatInt(exp.Unix(), 16)
+	mac := hmac.New(sha256.New, s.previewSecret)
+	mac.Write([]byte(jobID + ":" + expHex))
+	return expHex + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) verifyPreviewToken(token, jobID string, now time.Time) bool {
+	expHex, sigB64, ok := strings.Cut(token, ".")
+	if !ok || expHex == "" || sigB64 == "" || jobID == "" {
+		return false
+	}
+	expUnix, err := strconv.ParseInt(expHex, 16, 64)
+	if err != nil || now.Unix() > expUnix {
+		return false
+	}
+	gotMAC, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, s.previewSecret)
+	mac.Write([]byte(jobID + ":" + expHex))
+	return hmac.Equal(gotMAC, mac.Sum(nil))
+}
+
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, user auth.User) {
 	job, ok := s.ownedJob(r.Context(), user, r.PathValue("id"))
 	if !ok {
@@ -590,7 +628,34 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, user auth
 		writeError(w, http.StatusBadRequest, "invalid path")
 		return
 	}
-	raw, err := s.storage.ReadFile(r.Context(), job.ID, clean)
+	tok := s.signPreviewToken(job.ID, time.Now().Add(previewTokenTTL))
+	target := "/p/" + tok + "/" + url.PathEscape(job.ID) + "/" + clean
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+func (s *Server) handleSignedPreview(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	jobID := r.PathValue("id")
+	if !s.verifyPreviewToken(token, jobID, time.Now()) {
+		writeError(w, http.StatusUnauthorized, "invalid or expired preview token")
+		return
+	}
+	name := r.PathValue("filepath")
+	if name == "" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/p/"+token+"/"+url.PathEscape(jobID)+"/index.html", http.StatusFound)
+		return
+	}
+	clean, err := storage.CleanRelPath(name)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	raw, err := s.storage.ReadFile(r.Context(), jobID, clean)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "file not found")
@@ -607,6 +672,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, user auth
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
 }

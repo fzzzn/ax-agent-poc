@@ -210,11 +210,24 @@ func TestAuthAPIKeysCSRFAndJobFlow(t *testing.T) {
 	prevReq.AddCookie(aliceCookie)
 	prevRec := httptest.NewRecorder()
 	h.ServeHTTP(prevRec, prevReq)
-	if prevRec.Code != http.StatusOK || prevRec.Body.String() != "<h1>edited</h1>" {
-		t.Fatalf("preview = %d %q", prevRec.Code, prevRec.Body.String())
+	if prevRec.Code != http.StatusFound {
+		t.Fatalf("preview redirect = %d, want 302", prevRec.Code)
 	}
-	if prevRec.Header().Get("Content-Security-Policy") != "sandbox allow-scripts" || prevRec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("unexpected preview headers: %+v", prevRec.Header())
+	loc := prevRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/p/") || !strings.HasSuffix(loc, "/"+created.ID+"/index.html") {
+		t.Fatalf("unexpected preview redirect location: %q", loc)
+	}
+	signedReq := httptest.NewRequest(http.MethodGet, loc, nil)
+	signedRec := httptest.NewRecorder()
+	h.ServeHTTP(signedRec, signedReq)
+	if signedRec.Code != http.StatusOK || signedRec.Body.String() != "<h1>edited</h1>" {
+		t.Fatalf("signed preview = %d %q", signedRec.Code, signedRec.Body.String())
+	}
+	if signedRec.Header().Get("Content-Security-Policy") != "sandbox allow-scripts" ||
+		signedRec.Header().Get("Cache-Control") != "no-store" ||
+		signedRec.Header().Get("X-Frame-Options") != "SAMEORIGIN" ||
+		signedRec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("unexpected preview headers: %+v", signedRec.Header())
 	}
 
 	dlReq := httptest.NewRequest(http.MethodGet, "/jobs/"+created.ID+"/download", nil)
@@ -425,5 +438,95 @@ func TestAdminEndpointsAndGuards(t *testing.T) {
 	h.ServeHTTP(ledRec, ledReq)
 	if ledRec.Code != http.StatusOK || !strings.Contains(ledRec.Body.String(), "bonus") {
 		t.Fatalf("GET /api/admin/ledger = %d %s", ledRec.Code, ledRec.Body.String())
+	}
+}
+
+func TestSignedPreviewMultiFileAndSecurity(t *testing.T) {
+	srv, _, mgr := setupTestServer(t, "index.html")
+	h := srv.Handler()
+
+	aliceCookie := registerUserCookie(t, h, "alice@example.com")
+	bobCookie := registerUserCookie(t, h, "bob@example.com")
+
+	jobReq := httptest.NewRequest(http.MethodPost, "/api/jobs", strings.NewReader(`{"templateId":"landing-page","prompt":"multi-file"}`))
+	jobReq.Host = "example.test"
+	jobReq.Header.Set("Origin", "http://example.test")
+	jobReq.AddCookie(aliceCookie)
+	jobRec := httptest.NewRecorder()
+	h.ServeHTTP(jobRec, jobReq)
+	if jobRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/jobs = %d (%s)", jobRec.Code, jobRec.Body.String())
+	}
+	var created jobs.Job
+	_ = json.Unmarshal(jobRec.Body.Bytes(), &created)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, ok := mgr.Get(context.Background(), created.ID)
+		if ok && got.Status == jobs.StatusCompleted {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := srv.storage.WriteFile(context.Background(), created.ID, "assets/site.css", []byte("body{color:#111}")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Alice gets signed redirect from /jobs/{id}/preview/index.html.
+	prevReq := httptest.NewRequest(http.MethodGet, "/jobs/"+created.ID+"/preview/index.html", nil)
+	prevReq.AddCookie(aliceCookie)
+	prevRec := httptest.NewRecorder()
+	h.ServeHTTP(prevRec, prevReq)
+	if prevRec.Code != http.StatusFound {
+		t.Fatalf("preview redirect = %d, want 302", prevRec.Code)
+	}
+	loc := prevRec.Header().Get("Location")
+	prefix := strings.TrimSuffix(loc, "index.html")
+
+	// Subresource under /p/{token}/{id}/assets/site.css succeeds without any cookie.
+	cssReq := httptest.NewRequest(http.MethodGet, prefix+"assets/site.css", nil)
+	cssRec := httptest.NewRecorder()
+	h.ServeHTTP(cssRec, cssReq)
+	if cssRec.Code != http.StatusOK || cssRec.Body.String() != "body{color:#111}" {
+		t.Fatalf("signed css = %d %q", cssRec.Code, cssRec.Body.String())
+	}
+	if !strings.Contains(cssRec.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("css Content-Type = %q, want text/css", cssRec.Header().Get("Content-Type"))
+	}
+
+	// Bob cannot mint a preview token for Alice's job.
+	bobReq := httptest.NewRequest(http.MethodGet, "/jobs/"+created.ID+"/preview/index.html", nil)
+	bobReq.AddCookie(bobCookie)
+	bobRec := httptest.NewRecorder()
+	h.ServeHTTP(bobRec, bobReq)
+	if bobRec.Code != http.StatusNotFound {
+		t.Fatalf("bob preview = %d, want 404", bobRec.Code)
+	}
+
+	// Tampered token -> 401.
+	badReq := httptest.NewRequest(http.MethodGet, "/p/bad.token/"+created.ID+"/index.html", nil)
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered token = %d, want 401", badRec.Code)
+	}
+
+	// Token scoped to Alice's job cannot be reused for another job ID -> 401.
+	tok := strings.Split(strings.TrimPrefix(loc, "/p/"), "/")[0]
+	crossReq := httptest.NewRequest(http.MethodGet, "/p/"+tok+"/af-other/index.html", nil)
+	crossRec := httptest.NewRecorder()
+	h.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusUnauthorized {
+		t.Fatalf("cross-job token = %d, want 401", crossRec.Code)
+	}
+
+	// Expired token -> 401.
+	expiredTok := srv.signPreviewToken(created.ID, time.Now().Add(-time.Minute))
+	expReq := httptest.NewRequest(http.MethodGet, "/p/"+expiredTok+"/"+created.ID+"/index.html", nil)
+	expRec := httptest.NewRecorder()
+	h.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired token = %d, want 401", expRec.Code)
 	}
 }

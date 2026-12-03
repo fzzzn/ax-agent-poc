@@ -118,9 +118,14 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-Id", reqID)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		if strings.HasPrefix(r.URL.Path, "/p/") {
+			w.Header().Set("Referrer-Policy", "no-referrer")
+		} else {
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		}
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		if strings.HasPrefix(r.URL.Path, "/jobs/") && strings.Contains(r.URL.Path, "/preview") {
+		isPreview := strings.HasPrefix(r.URL.Path, "/p/") || (strings.HasPrefix(r.URL.Path, "/jobs/") && strings.Contains(r.URL.Path, "/preview"))
+		if isPreview {
 			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		} else {
 			w.Header().Set("X-Frame-Options", "DENY")
