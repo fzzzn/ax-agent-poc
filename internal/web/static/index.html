@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>AgentForge — Agent Task Console</title>
   <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/workspace.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -30,6 +31,10 @@
         <strong id="credit-count">—</strong>
         <span id="credit-label">credits</span>
       </button>
+      <div class="mode-switch" role="group" aria-label="Console view">
+        <button type="button" class="btn ghost small mode-btn" id="mode-workspace-btn" aria-pressed="true">Workspace</button>
+        <button type="button" class="btn ghost small mode-btn" id="mode-jobs-btn" aria-pressed="false">Jobs</button>
+      </div>
       <button type="button" class="btn ghost small" id="admin-btn" hidden>Admin</button>
       <button type="button" class="btn ghost small" id="keys-btn">API Keys</button>
       <button type="button" class="btn ghost small" id="logout-btn">Sign out</button>
@@ -83,6 +88,164 @@
         </a>
       </div>
     </div>
+  </section>
+
+  <section id="workspace-view" class="ws-shell" data-mobile-pane="chat" hidden>
+    <nav id="ws-mobile-nav" class="ws-mobile-nav" aria-label="Workspace sections">
+      <button type="button" class="ws-mobile-btn" data-mobile-pane="threads" aria-selected="false">Threads</button>
+      <button type="button" class="ws-mobile-btn" data-mobile-pane="chat" aria-selected="true">Chat</button>
+      <button type="button" class="ws-mobile-btn" data-mobile-pane="workbench" aria-selected="false">Workbench</button>
+    </nav>
+
+    <aside class="ws-sidebar" aria-label="Threads">
+      <div class="ws-side-head">
+        <h2>Threads</h2>
+        <div class="ws-side-actions">
+          <button type="button" class="btn primary small" id="ws-new-btn">+ New</button>
+          <button type="button" class="icon-btn" id="ws-refresh-btn" title="Refresh threads" aria-label="Refresh threads">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="ws-search-wrap">
+        <input id="ws-search" type="search" placeholder="Search threads…" aria-label="Search threads">
+      </div>
+
+      <form id="ws-new-form" class="ws-new-form" hidden>
+        <input id="ws-new-title" type="text" placeholder="Thread title (optional)" maxlength="100">
+        <div class="ws-new-row">
+          <select id="ws-new-engine" aria-label="Engine">
+            <option value="builtin">Builtin Agent</option>
+            <option value="omp">OMP Agent</option>
+          </select>
+          <select id="ws-new-model" aria-label="Model"></select>
+        </div>
+        <div class="ws-new-actions">
+          <button type="submit" class="btn primary small">Create</button>
+          <button type="button" class="btn ghost small" id="ws-new-cancel">Cancel</button>
+        </div>
+      </form>
+
+      <ul id="ws-thread-list" class="ws-thread-list" aria-label="Threads"></ul>
+      <div id="ws-threads-empty" class="ws-empty-side" hidden>
+        <p>No threads yet. Click <strong>+ New</strong> or send a prompt to start.</p>
+      </div>
+    </aside>
+
+    <section class="ws-chat" aria-label="Chat">
+      <header id="ws-chat-head" class="ws-chat-head">
+        <div class="ws-chat-title-wrap">
+          <h2 id="ws-chat-title">New Workspace</h2>
+          <button type="button" class="btn ghost small" id="ws-rename-btn" hidden>Rename</button>
+        </div>
+        <div class="ws-chat-controls">
+          <span id="ws-sandbox-pill" class="ws-sb-pill" data-state="cold">
+            <span class="sb-dot cold" aria-hidden="true"></span>
+            <span id="ws-sandbox-label">cold</span>
+          </span>
+          <button type="button" class="btn ghost small" id="ws-sandbox-toggle" hidden>Wake</button>
+          <a id="ws-download-link" class="btn ghost small" href="#" hidden>.tar.gz</a>
+        </div>
+      </header>
+
+      <div id="ws-messages" class="ws-messages" role="log" aria-live="polite">
+        <div id="ws-chat-empty" class="ws-chat-empty">
+          <h3>AgentForge Workspace</h3>
+          <p>Persistent gVisor sandboxes with multi-provider streaming, live file editing, and instant preview.</p>
+          <div class="ws-starters">
+            <button type="button" class="ws-starter-chip" data-prompt="Build a modern responsive SaaS landing page in /workspace/index.html with embedded CSS and dark/light toggle.">SaaS Landing Page</button>
+            <button type="button" class="ws-starter-chip" data-prompt="Create an interactive Pomodoro + task timer web app in /workspace/index.html with clean CSS and localStorage persistence.">Pomodoro Web App</button>
+            <button type="button" class="ws-starter-chip" data-prompt="Write a Python CLI script in /workspace/analyze.py with unit tests and run pytest to verify it.">Python Script + Tests</button>
+          </div>
+        </div>
+      </div>
+
+      <form id="ws-composer" class="ws-composer">
+        <div id="ws-no-models-banner" class="ws-banner-warn" hidden>
+          No LLM models configured yet. Configure <code>OPENAI_*</code> / <code>ANTHROPIC_*</code> or add one in <strong>Admin → Providers</strong>, or switch engine to <strong>OMP</strong>.
+        </div>
+        <div class="ws-composer-bar">
+          <div class="ws-composer-selects">
+            <select id="ws-engine-select" aria-label="Agent engine">
+              <option value="builtin">Engine: Builtin</option>
+              <option value="omp">Engine: OMP</option>
+            </select>
+            <select id="ws-model-select" aria-label="Model"></select>
+          </div>
+          <span class="ws-cost-hint">1 credit / turn</span>
+        </div>
+        <div class="ws-composer-input-row">
+          <textarea id="ws-prompt" rows="3" placeholder="Describe what to build or change… (Ctrl/Cmd+Enter to send)"></textarea>
+          <div class="ws-composer-btns">
+            <button type="submit" class="btn primary" id="ws-send-btn">Send</button>
+            <button type="button" class="btn ghost" id="ws-stop-btn" hidden>Stop</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <aside class="ws-workbench" aria-label="Workbench">
+      <div class="ws-wb-tabs" role="tablist">
+        <button type="button" class="ws-wb-tab" id="wb-tab-files" role="tab" aria-selected="true">Files &amp; Editor</button>
+        <button type="button" class="ws-wb-tab" id="wb-tab-preview" role="tab" aria-selected="false">Live Preview</button>
+      </div>
+
+      <div id="wb-files-pane" class="wb-pane">
+        <div class="wb-toolbar">
+          <div class="wb-toolbar-left">
+            <button type="button" class="btn ghost small" id="wb-new-file-btn">+ New File</button>
+            <button type="button" class="btn ghost small" id="wb-refresh-files-btn">Refresh</button>
+          </div>
+          <span id="wb-files-count" class="ws-muted-small">0 files</span>
+        </div>
+
+        <form id="wb-new-file-form" class="wb-new-file-form" hidden>
+          <input id="wb-new-file-path" type="text" placeholder="e.g. assets/site.css">
+          <button type="submit" class="btn primary small">Create</button>
+          <button type="button" class="btn ghost small" id="wb-new-file-cancel">Cancel</button>
+        </form>
+
+        <div class="wb-split">
+          <div id="wb-file-tree" class="wb-tree" aria-label="Workspace files"></div>
+          <div class="wb-editor-wrap" id="wb-editor-wrap">
+            <div class="wb-editor-bar">
+              <div class="wb-editor-meta">
+                <span id="wb-editor-path" class="wb-editor-path">Select a file</span>
+                <span id="wb-dirty" class="file-editor-dirty" hidden>unsaved</span>
+              </div>
+              <div class="wb-editor-actions">
+                <button type="button" class="btn primary small" id="wb-save-btn" disabled>Save</button>
+                <button type="button" class="btn ghost small danger-text" id="wb-delete-btn" disabled>Delete</button>
+              </div>
+            </div>
+            <textarea id="wb-editor" class="wb-editor-input" spellcheck="false" placeholder="Select a file from the tree to view or edit it…" disabled></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div id="wb-preview-pane" class="wb-pane" hidden>
+        <div class="wb-toolbar">
+          <div class="wb-vp-group" role="group" aria-label="Preview viewport">
+            <button type="button" class="btn ghost small wb-vp-btn" data-vp="desktop" aria-pressed="true">Desktop</button>
+            <button type="button" class="btn ghost small wb-vp-btn" data-vp="tablet" aria-pressed="false">Tablet</button>
+            <button type="button" class="btn ghost small wb-vp-btn" data-vp="mobile" aria-pressed="false">Mobile</button>
+          </div>
+          <div class="wb-toolbar-right">
+            <button type="button" class="btn ghost small" id="wb-preview-refresh">Refresh</button>
+            <a id="wb-preview-open" class="btn ghost small" href="#" target="_blank" rel="noopener" hidden>Open Tab</a>
+          </div>
+        </div>
+        <div id="wb-preview-stage" class="wb-preview-stage vp-desktop">
+          <iframe id="wb-preview-frame" title="Workspace Live Preview" sandbox="allow-scripts" hidden></iframe>
+          <div id="wb-preview-empty" class="wb-preview-empty">
+            <p>No <code>index.html</code> exported yet. Ask the agent to build a web page or create <code>index.html</code>.</p>
+          </div>
+        </div>
+      </div>
+    </aside>
   </section>
 
   <main id="main" class="layout" data-mobile-tab="compose" hidden>
@@ -166,6 +329,7 @@
         <button type="button" class="auth-tab" id="admin-tab-users" role="tab" aria-selected="true">Users</button>
         <button type="button" class="auth-tab" id="admin-tab-jobs" role="tab" aria-selected="false">All Jobs</button>
         <button type="button" class="auth-tab" id="admin-tab-ledger" role="tab" aria-selected="false">Credit Ledger</button>
+        <button type="button" class="auth-tab" id="admin-tab-providers" role="tab" aria-selected="false">Providers</button>
       </div>
 
       <div id="admin-users-pane" class="admin-pane">
@@ -185,6 +349,24 @@
 
       <div id="admin-ledger-pane" class="admin-pane" hidden>
         <div id="admin-ledger-list" class="ledger-list"></div>
+      </div>
+
+      <div id="admin-providers-pane" class="admin-pane" hidden>
+        <form id="admin-provider-form" class="provider-form">
+          <div class="provider-form-grid">
+            <input id="prov-name" type="text" placeholder="Provider name (e.g. OpenAI / Ollama)" required>
+            <select id="prov-kind" aria-label="Provider kind">
+              <option value="openai">OpenAI Compatible</option>
+              <option value="anthropic">Anthropic</option>
+            </select>
+            <input id="prov-baseurl" type="url" placeholder="Base URL (e.g. https://api.openai.com/v1)" required>
+            <input id="prov-apikey" type="password" placeholder="API Key (optional for local)">
+            <input id="prov-models" type="text" placeholder="Models (comma-separated, e.g. gpt-4.1,gpt-4.1-mini)" required>
+            <label class="prov-check"><input id="prov-enabled" type="checkbox" checked> Enabled</label>
+          </div>
+          <button type="submit" class="btn primary small">Add Provider</button>
+        </form>
+        <div id="admin-providers-list" class="providers-list"></div>
       </div>
     </div>
   </section>
@@ -224,5 +406,6 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="/static/app.js" defer></script>
+  <script src="/static/workspace.js" defer></script>
 </body>
 </html>

@@ -24,6 +24,7 @@
     adminTab: 'users',
     adminJobStatus: '',
     mobileTab: 'compose',
+    mode: 'workspace',
   };
   let detailRefs = null;
 
@@ -144,6 +145,18 @@
     });
   }
 
+  function setConsoleMode(mode) {
+    if (mode !== 'workspace' && mode !== 'jobs') mode = 'workspace';
+    state.mode = mode;
+    const wsBtn = $('#mode-workspace-btn');
+    const jobsBtn = $('#mode-jobs-btn');
+    if (wsBtn) wsBtn.setAttribute('aria-pressed', mode === 'workspace' ? 'true' : 'false');
+    if (jobsBtn) jobsBtn.setAttribute('aria-pressed', mode === 'jobs' ? 'true' : 'false');
+    if (!state.user || state.adminOpen) return;
+    $('#workspace-view').hidden = mode !== 'workspace';
+    $('#main').hidden = mode !== 'jobs';
+  }
+
   function enterLoggedOut() {
     hideBootLoader();
     closeStream();
@@ -158,24 +171,28 @@
     $('#user-bar').hidden = true;
     $('#admin-btn').hidden = true;
     $('#admin-view').hidden = true;
+    $('#workspace-view').hidden = true;
     $('#main').hidden = true;
     $('#account-modal').hidden = true;
     $('#auth-view').hidden = false;
+    if (window.AFWorkspace) window.AFWorkspace.onLogout();
   }
 
   function enterLoggedIn(user) {
+    const firstLogin = !state.user;
     hideBootLoader();
     state.user = user;
     $('#auth-view').hidden = true;
     $('#user-bar').hidden = false;
     $('#admin-btn').hidden = user.role !== 'admin';
     $('#admin-btn').setAttribute('aria-pressed', state.adminOpen ? 'true' : 'false');
-    $('#main').hidden = state.adminOpen;
     $('#admin-view').hidden = !state.adminOpen;
+    setConsoleMode(state.mode);
     $('#user-identity').textContent = user.email || user.name || 'Signed in';
     setCredits(user.credits);
     const storageLabel = user.storageBackend ? ` · storage ${user.storageBackend}` : '';
     $('#jobs-tenant').textContent = `atespace ${user.atespace || 'default'}${storageLabel}`;
+    if (firstLogin && window.AFWorkspace) window.AFWorkspace.onLogin(user);
   }
 
   function setAuthMode(mode) {
@@ -1044,9 +1061,14 @@
     if (!state.user || state.user.role !== 'admin') open = false;
     state.adminOpen = open;
     $('#admin-btn').setAttribute('aria-pressed', open ? 'true' : 'false');
-    $('#main').hidden = open;
     $('#admin-view').hidden = !open;
-    if (open) refreshAdmin();
+    if (open) {
+      $('#workspace-view').hidden = true;
+      $('#main').hidden = true;
+      refreshAdmin();
+    } else {
+      setConsoleMode(state.mode);
+    }
   }
 
   function switchAdminTab(tab) {
@@ -1054,12 +1076,15 @@
     $('#admin-tab-users').setAttribute('aria-selected', tab === 'users' ? 'true' : 'false');
     $('#admin-tab-jobs').setAttribute('aria-selected', tab === 'jobs' ? 'true' : 'false');
     $('#admin-tab-ledger').setAttribute('aria-selected', tab === 'ledger' ? 'true' : 'false');
+    $('#admin-tab-providers').setAttribute('aria-selected', tab === 'providers' ? 'true' : 'false');
     $('#admin-users-pane').hidden = tab !== 'users';
     $('#admin-jobs-pane').hidden = tab !== 'jobs';
     $('#admin-ledger-pane').hidden = tab !== 'ledger';
+    $('#admin-providers-pane').hidden = tab !== 'providers';
     if (tab === 'users') loadAdminUsers();
     else if (tab === 'jobs') loadAdminJobs(state.adminJobStatus);
-    else loadAdminLedger();
+    else if (tab === 'ledger') loadAdminLedger();
+    else if (tab === 'providers' && window.AFWorkspace) window.AFWorkspace.loadAdminProviders();
   }
 
   function refreshAdmin() {
@@ -1245,6 +1270,15 @@
     $('#admin-tab-users').addEventListener('click', () => switchAdminTab('users'));
     $('#admin-tab-jobs').addEventListener('click', () => switchAdminTab('jobs'));
     $('#admin-tab-ledger').addEventListener('click', () => switchAdminTab('ledger'));
+    $('#admin-tab-providers').addEventListener('click', () => switchAdminTab('providers'));
+    $('#mode-workspace-btn').addEventListener('click', () => {
+      if (state.adminOpen) setAdminView(false);
+      setConsoleMode('workspace');
+    });
+    $('#mode-jobs-btn').addEventListener('click', () => {
+      if (state.adminOpen) setAdminView(false);
+      setConsoleMode('jobs');
+    });
     $$('#admin-job-filters button').forEach((b) => b.addEventListener('click', () => loadAdminJobs(b.dataset.status)));
     $('#keys-btn').addEventListener('click', () => openAccountModal('keys'));
     $('#credit-badge').addEventListener('click', () => openAccountModal('ledger'));
@@ -1295,5 +1329,6 @@
     setInterval(pollActive, 15000);
   }
 
+  window.AF = { api, h, showToast, fmtDate, loadMe, state };
   init();
 })();
