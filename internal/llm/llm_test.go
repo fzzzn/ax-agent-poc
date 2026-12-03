@@ -52,6 +52,21 @@ func TestNormalizeHistory(t *testing.T) {
 	if gotAnth[1].Thinking != "secret chain" {
 		t.Fatalf("expected thinking preserved for anthropic")
 	}
+
+	// In-turn assistant tool call after the latest user message preserves Thinking for OpenAI.
+	inTurn := []Message{
+		{Role: "user", Content: "build it"},
+		{
+			Role:      "assistant",
+			Thinking:  "plan step",
+			ToolCalls: []ToolCall{{ID: "tc3", Name: "list_files", Input: json.RawMessage(`{}`)}},
+		},
+		{Role: "tool", ToolCallID: "tc3", ToolName: "list_files", Content: "index.html"},
+	}
+	gotInTurn := NormalizeHistory(KindOpenAI, inTurn)
+	if len(gotInTurn) != 3 || gotInTurn[1].Thinking != "plan step" {
+		t.Fatalf("expected in-turn thinking preserved for openai, got %#v", gotInTurn)
+	}
 }
 
 func TestOpenAIClientStreamAndFallback(t *testing.T) {
@@ -122,6 +137,69 @@ func TestOpenAIClientStreamAndFallback(t *testing.T) {
 	}
 	if usage.InputTokens != 12 || usage.OutputTokens != 7 {
 		t.Fatalf("usage = %+v", usage)
+	}
+}
+
+func TestOpenAIClientReasoningAndSSEErrorRetry(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		msgs, _ := body["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("len(messages) = %d, want 3", len(msgs))
+		}
+		asst := msgs[1].(map[string]any)
+		if _, hasContent := asst["content"]; !hasContent {
+			t.Fatalf("expected assistant content key even when empty: %#v", asst)
+		}
+		if asst["reasoning_content"] != "plan step" {
+			t.Fatalf("expected reasoning_content=plan step, got %#v", asst["reasoning_content"])
+		}
+		toolMsg := msgs[2].(map[string]any)
+		if _, hasContent := toolMsg["content"]; !hasContent {
+			t.Fatalf("expected tool content key even when empty: %#v", toolMsg)
+		}
+		if toolMsg["name"] != "list_files" {
+			t.Fatalf("expected tool name=list_files, got %#v", toolMsg["name"])
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"error\":{\"message\":\"litellm.APIConnectionError: OpenAIException - The request is invalid\"}}\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"All good.\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(srv.URL, "sk-test")
+	var out strings.Builder
+	_, err := client.Stream(context.Background(), ChatRequest{
+		Model: "deepseek-v4.1-flash-1017",
+		Messages: []Message{
+			{Role: "user", Content: "check"},
+			{
+				Role:      "assistant",
+				Thinking:  "plan step",
+				ToolCalls: []ToolCall{{ID: "call_1", Name: "list_files", Input: json.RawMessage(`{}`)}},
+			},
+			{Role: "tool", ToolCallID: "call_1", ToolName: "list_files", Content: ""},
+		},
+	}, func(ev StreamEvent) {
+		if ev.Type == "text_delta" {
+			out.WriteString(ev.Delta)
+		}
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	if calls.Load() != 2 || out.String() != "All good." {
+		t.Fatalf("calls=%d out=%q", calls.Load(), out.String())
 	}
 }
 

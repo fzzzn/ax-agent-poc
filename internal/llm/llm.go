@@ -107,7 +107,9 @@ type Client interface {
 // NormalizeHistory sanitizes conversation history before sending it to a
 // specific provider kind:
 //   - Drops system messages (passed separately via ChatRequest.System).
-//   - Strips Thinking when targeting OpenAI-compatible endpoints.
+//   - Preserves Thinking for Anthropic, and for OpenAI-compatible endpoints
+//     when an assistant message has tool_calls after the latest user message
+//     (in-turn tool loop, required by DeepSeek thinking mode).
 //   - Synthesizes error tool_results for any assistant tool_calls lacking results
 //     (e.g., from a cancelled turn).
 //   - Drops orphan tool_result messages without a matching preceding tool_call.
@@ -115,6 +117,12 @@ type Client interface {
 func NormalizeHistory(kind ProviderKind, msgs []Message) []Message {
 	if len(msgs) == 0 {
 		return nil
+	}
+	lastUserIdx := -1
+	for i, m := range msgs {
+		if strings.ToLower(strings.TrimSpace(m.Role)) == "user" {
+			lastUserIdx = i
+		}
 	}
 	var out []Message
 	pending := map[string]ToolCall{}
@@ -136,7 +144,7 @@ func NormalizeHistory(kind ProviderKind, msgs []Message) []Message {
 		pendingOrder = nil
 	}
 
-	for _, m := range msgs {
+	for idx, m := range msgs {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		switch role {
 		case "system":
@@ -162,7 +170,7 @@ func NormalizeHistory(kind ProviderKind, msgs []Message) []Message {
 				Role:    "assistant",
 				Content: m.Content,
 			}
-			if kind == KindAnthropic {
+			if kind == KindAnthropic || (kind == KindOpenAI && len(m.ToolCalls) > 0 && idx > lastUserIdx) {
 				cp.Thinking = m.Thinking
 			}
 			if len(m.ToolCalls) > 0 {

@@ -34,10 +34,12 @@ func NewOpenAIClient(baseURL, apiKey string) *OpenAIClient {
 func (c *OpenAIClient) Kind() ProviderKind { return KindOpenAI }
 
 type openAIMsg struct {
-	Role       string           `json:"role"`
-	Content    any              `json:"content,omitempty"`
-	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string           `json:"tool_call_id,omitempty"`
+	Role             string           `json:"role"`
+	Content          string           `json:"content"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	Name             string           `json:"name,omitempty"`
 }
 
 type openAIToolCall struct {
@@ -66,37 +68,71 @@ func (c *OpenAIClient) Stream(ctx context.Context, req ChatRequest, emit func(St
 	if c.BaseURL == "" {
 		return Usage{}, fmt.Errorf("llm/openai: empty base URL")
 	}
-	resp, err := c.doRequest(ctx, req, true)
-	if err != nil {
-		return Usage{}, err
+
+	type attempt struct {
+		includeUsage     bool
+		includeReasoning bool
 	}
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		resp, err = c.doRequest(ctx, req, false)
+	attempts := []attempt{
+		{includeUsage: true, includeReasoning: true},
+		{includeUsage: false, includeReasoning: true},
+		{includeUsage: false, includeReasoning: false},
+	}
+
+	var lastErr error
+	for i, att := range attempts {
+		resp, hadReasoning, err := c.doRequest(ctx, req, att.includeUsage, att.includeReasoning)
 		if err != nil {
 			return Usage{}, err
 		}
+
+		hasNext := i+1 < len(attempts) && (attempts[i+1].includeReasoning || hadReasoning)
+		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && hasNext {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+			_ = resp.Body.Close()
+			return Usage{}, fmt.Errorf("llm/openai: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+
+		emitted := false
+		wrappedEmit := func(ev StreamEvent) {
+			if ev.Type == "thinking_delta" || ev.Type == "text_delta" || ev.Type == "tool_call" {
+				emitted = true
+			}
+			if emit != nil {
+				emit(ev)
+			}
+		}
+		usage, streamErr := parseOpenAISSE(resp.Body, wrappedEmit)
+		_ = resp.Body.Close()
+		if streamErr == nil {
+			return usage, nil
+		}
+		lastErr = streamErr
+		if emitted || !hasNext {
+			return usage, streamErr
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return Usage{}, fmt.Errorf("llm/openai: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	return parseOpenAISSE(resp.Body, emit)
+	return Usage{}, lastErr
 }
 
-func (c *OpenAIClient) doRequest(ctx context.Context, req ChatRequest, includeUsage bool) (*http.Response, error) {
+func (c *OpenAIClient) doRequest(ctx context.Context, req ChatRequest, includeUsage, includeReasoning bool) (*http.Response, bool, error) {
 	msgs := make([]openAIMsg, 0, len(req.Messages)+1)
 	if strings.TrimSpace(req.System) != "" {
 		msgs = append(msgs, openAIMsg{Role: "system", Content: req.System})
 	}
+	hadReasoning := false
 	for _, m := range NormalizeHistory(KindOpenAI, req.Messages) {
 		switch m.Role {
 		case "assistant":
-			om := openAIMsg{Role: "assistant"}
-			if m.Content != "" {
-				om.Content = m.Content
+			om := openAIMsg{Role: "assistant", Content: m.Content}
+			if includeReasoning && m.Thinking != "" {
+				om.ReasoningContent = m.Thinking
+				hadReasoning = true
 			}
 			for _, tc := range m.ToolCalls {
 				args := string(tc.Input)
@@ -117,6 +153,7 @@ func (c *OpenAIClient) doRequest(ctx context.Context, req ChatRequest, includeUs
 			msgs = append(msgs, openAIMsg{
 				Role:       "tool",
 				ToolCallID: m.ToolCallID,
+				Name:       m.ToolName,
 				Content:    m.Content,
 			})
 		default:
@@ -159,11 +196,11 @@ func (c *OpenAIClient) doRequest(ctx context.Context, req ChatRequest, includeUs
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("llm/openai: marshal request: %w", err)
+		return nil, hadReasoning, fmt.Errorf("llm/openai: marshal request: %w", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("llm/openai: build request: %w", err)
+		return nil, hadReasoning, fmt.Errorf("llm/openai: build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
@@ -174,7 +211,8 @@ func (c *OpenAIClient) doRequest(ctx context.Context, req ChatRequest, includeUs
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return client.Do(httpReq)
+	resp, err := client.Do(httpReq)
+	return resp, hadReasoning, err
 }
 
 func parseOpenAISSE(r io.Reader, emit func(StreamEvent)) (Usage, error) {
