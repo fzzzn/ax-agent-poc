@@ -369,6 +369,14 @@
   color: var(--muted);
 }
 
+.ws-msg-error-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ws-msg-error-row .ws-msg-error { flex: 1; }
+.ws-retry-btn { flex-shrink: 0; }
 .ws-msg-error {
   padding: 8px 10px;
   border-radius: 8px;

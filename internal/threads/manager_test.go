@@ -197,3 +197,98 @@ func TestThreadLifecycleLRUEvictionAndLease(t *testing.T) {
 	}
 	mgr.ReleaseTerminalLease(th2.ID)
 }
+
+func TestFailedTurnRefundsAndRetryTurn(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	database, err := db.Open("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.NewLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSvc := auth.New(database, auth.Config{SignupCredits: 5, SessionTTL: time.Hour})
+	user, err := authSvc.Register(ctx, "retry@example.com", "password123", "Retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"error":"upstream rejected"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered!\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(mockLLM.Close)
+
+	reg := llm.NewRegistry(llm.RegistryConfig{
+		DB: database,
+		EnvProviders: []llm.ProviderConfig{
+			{ID: "openai", Name: "OpenAI", Kind: llm.KindOpenAI, BaseURL: mockLLM.URL, APIKey: "k", Models: []string{"m1"}, Enabled: true},
+		},
+		DefaultModel: "openai/m1",
+	})
+	mgr, err := New(Config{
+		DB: database, Storage: store, Sandbox: &stubSandbox{}, Registry: reg, Credits: authSvc, MaxConcurrent: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+
+	th, err := mgr.Create(ctx, user.ID, CreateInput{Title: "Retryable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mgr.SendMessage(ctx, user, th.ID, SendMessageInput{Content: "fix bug"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, _ := mgr.ListMessages(ctx, th.ID)
+		if len(msgs) == 2 && msgs[1].Status == "failed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Failed turn must refund the credit back to 5.
+	uAfterFail, _ := authSvc.GetUserByID(ctx, user.ID)
+	if uAfterFail.Credits != 5 {
+		t.Fatalf("credits after failed turn = %d, want 5", uAfterFail.Credits)
+	}
+
+	// RetryTurn replaces the failed assistant message without duplicating user message.
+	if _, _, err := mgr.RetryTurn(ctx, uAfterFail, th.ID, SendMessageInput{}); err != nil {
+		t.Fatalf("RetryTurn: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs, _ := mgr.ListMessages(ctx, th.ID)
+		if len(msgs) == 2 && msgs[1].Status == "completed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	msgs, _ := mgr.ListMessages(ctx, th.ID)
+	if len(msgs) != 2 || msgs[0].Content != "fix bug" || msgs[1].Content != "Recovered!" {
+		t.Fatalf("unexpected messages after retry: %+v", msgs)
+	}
+	uAfterRetry, _ := authSvc.GetUserByID(ctx, user.ID)
+	if uAfterRetry.Credits != 4 {
+		t.Fatalf("credits after retry = %d, want 4", uAfterRetry.Credits)
+	}
+}

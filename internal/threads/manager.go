@@ -30,6 +30,7 @@ var (
 	ErrTurnActive      = errors.New("threads: a turn is already running on this thread")
 	ErrInvalidEngine   = errors.New("threads: engine must be builtin or omp")
 	ErrSandboxConflict = errors.New("threads: sandbox busy")
+	ErrNothingToRetry  = errors.New("threads: no failed or cancelled turn to retry")
 )
 
 const (
@@ -655,6 +656,117 @@ func (m *Manager) SendMessage(ctx context.Context, user auth.User, threadID stri
 	return userMsg, asstMsg, nil
 }
 
+// RetryTurn deletes the trailing failed/cancelled assistant message and re-runs
+// the preceding user prompt without duplicating the user message or feeding the
+// failed turn back into LLM history.
+func (m *Manager) RetryTurn(ctx context.Context, user auth.User, threadID string, in SendMessageInput) (*Message, *Message, error) {
+	th, ok := m.Get(ctx, threadID)
+	if !ok || th.UserID != user.ID {
+		return nil, nil, ErrThreadNotFound
+	}
+
+	msgs, err := m.ListMessages(ctx, threadID)
+	if err != nil || len(msgs) < 2 {
+		return nil, nil, ErrNothingToRetry
+	}
+	last := msgs[len(msgs)-1]
+	prev := msgs[len(msgs)-2]
+	if last.Role != "assistant" || (last.Status != "failed" && last.Status != "cancelled") || prev.Role != "user" {
+		return nil, nil, ErrNothingToRetry
+	}
+
+	engineName := strings.ToLower(strings.TrimSpace(in.Engine))
+	if engineName == "" {
+		engineName = th.Engine
+	}
+	if engineName != "builtin" && engineName != "omp" {
+		return nil, nil, ErrInvalidEngine
+	}
+	modelSpec := strings.TrimSpace(in.Model)
+	if modelSpec == "" {
+		modelSpec = th.Model
+	}
+
+	var llmClient llm.Client
+	var resolvedModel string
+	if engineName == "builtin" {
+		if m.cfg.Registry == nil {
+			return nil, nil, llm.ErrNoProviderEnabled
+		}
+		llmClient, resolvedModel, _, err = m.cfg.Registry.Resolve(ctx, modelSpec)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		resolvedModel = modelSpec
+		if resolvedModel == "" {
+			resolvedModel = m.cfg.DefaultAXModel
+		}
+	}
+
+	m.turnsMu.Lock()
+	if m.activeTurns[threadID] != nil {
+		m.turnsMu.Unlock()
+		return nil, nil, ErrTurnActive
+	}
+	turnCtx, turnCancel := context.WithCancel(m.ctx)
+	m.activeTurns[threadID] = turnCancel
+	m.turnsMu.Unlock()
+
+	asstMsgID := "tm-" + newHexID(8)
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339Nano)
+
+	if err := m.cfg.Credits.DeductCredit(ctx, user.ID, asstMsgID, 1, "thread_turn_retry"); err != nil {
+		m.clearTurn(threadID, turnCancel)
+		return nil, nil, err
+	}
+
+	if _, err := m.db.ExecContext(ctx, m.db.Rebind(`DELETE FROM thread_messages WHERE id = ?`), last.ID); err != nil {
+		_ = m.cfg.Credits.RefundCredit(context.Background(), user.ID, asstMsgID, 1, "thread_db_error")
+		m.clearTurn(threadID, turnCancel)
+		return nil, nil, err
+	}
+
+	asstMsg := &Message{
+		ID:             asstMsgID,
+		ThreadID:       threadID,
+		Role:           "assistant",
+		Status:         "running",
+		Model:          modelSpec,
+		Engine:         engineName,
+		CreditsCharged: 1,
+		CreatedAt:      now,
+	}
+	if _, err := m.db.ExecContext(
+		ctx,
+		m.db.Rebind(`INSERT INTO thread_messages (id, thread_id, role, content, status, model, engine, credits_charged, created_at) VALUES (?, ?, 'assistant', '', 'running', ?, ?, 1, ?)`),
+		asstMsg.ID, threadID, modelSpec, engineName, nowStr,
+	); err != nil {
+		_ = m.cfg.Credits.RefundCredit(context.Background(), user.ID, asstMsgID, 1, "thread_db_error")
+		m.clearTurn(threadID, turnCancel)
+		return nil, nil, err
+	}
+
+	_, _ = m.db.ExecContext(
+		ctx,
+		m.db.Rebind(`UPDATE threads SET engine = ?, model = ?, last_active_at = ?, updated_at = ? WHERE id = ?`),
+		engineName, modelSpec, nowStr, nowStr, threadID,
+	)
+
+	history := m.loadLLMHistory(ctx, threadID, prev.ID)
+	atespace := user.Atespace
+	if atespace == "" {
+		atespace = m.userAtespace(ctx, user.ID)
+	}
+
+	userCopy := prev
+	m.wg.Add(1)
+	go m.runTurnWorker(turnCtx, turnCancel, user.ID, atespace, th, &userCopy, asstMsg, engineName, resolvedModel, llmClient, history)
+
+	return &userCopy, asstMsg, nil
+}
+
 func (m *Manager) runTurnWorker(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -737,6 +849,7 @@ func (m *Manager) runTurnWorker(
 
 	status := "completed"
 	errMsg := ""
+	credits := 1
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) {
 			status = "cancelled"
@@ -744,9 +857,11 @@ func (m *Manager) runTurnWorker(
 		} else {
 			status = "failed"
 			errMsg = runErr.Error()
+			_ = m.cfg.Credits.RefundCredit(context.Background(), userID, asstMsg.ID, 1, "thread_turn_failed")
+			credits = 0
 		}
 	}
-	m.finishAssistantMessage(th.ID, asstMsg.ID, started, status, res.FinalText, res.ToolCalls, res.Usage, 1, errMsg)
+	m.finishAssistantMessage(th.ID, asstMsg.ID, started, status, res.FinalText, res.ToolCalls, res.Usage, credits, errMsg)
 	m.touchActive(th.ID)
 	m.hub.Publish(th.ID, Event{
 		Type: "turn_done",
@@ -937,28 +1052,10 @@ func (m *Manager) loadLLMHistory(ctx context.Context, threadID, excludeMsgID str
 	if err != nil {
 		return nil
 	}
-	events, _ := m.ListEvents(ctx, threadID)
-	resultsByCall := map[string]struct {
-		output  string
-		isError bool
-	}{}
-	for _, ev := range events {
-		if ev.Kind == "tool_result" {
-			id, _ := ev.Payload["toolCallId"].(string)
-			out, _ := ev.Payload["output"].(string)
-			isErr, _ := ev.Payload["isError"].(bool)
-			if id != "" {
-				resultsByCall[id] = struct {
-					output  string
-					isError bool
-				}{output: out, isError: isErr}
-			}
-		}
-	}
 
 	var out []llm.Message
 	for _, msg := range msgs {
-		if msg.ID == excludeMsgID || msg.Status == "running" {
+		if msg.ID == excludeMsgID || msg.Status != "completed" {
 			continue
 		}
 		if msg.Role == "user" {
@@ -966,21 +1063,23 @@ func (m *Manager) loadLLMHistory(ctx context.Context, threadID, excludeMsgID str
 			continue
 		}
 		if msg.Role == "assistant" {
-			out = append(out, llm.Message{
-				Role:      "assistant",
-				Content:   msg.Content,
-				ToolCalls: msg.ToolCalls,
-			})
-			for _, tc := range msg.ToolCalls {
-				if r, ok := resultsByCall[tc.ID]; ok {
-					out = append(out, llm.Message{
-						Role:       "tool",
-						ToolCallID: tc.ID,
-						ToolName:   tc.Name,
-						Content:    r.output,
-						IsError:    r.isError,
-					})
+			content := strings.TrimSpace(msg.Content)
+			if content == "" && len(msg.ToolCalls) > 0 {
+				names := make([]string, 0, len(msg.ToolCalls))
+				for _, tc := range msg.ToolCalls {
+					if tc.Name != "" {
+						names = append(names, tc.Name)
+					}
 				}
+				if len(names) > 0 {
+					content = "[Ran tools: " + strings.Join(names, ", ") + "]"
+				}
+			}
+			if content != "" {
+				out = append(out, llm.Message{
+					Role:    "assistant",
+					Content: content,
+				})
 			}
 		}
 	}

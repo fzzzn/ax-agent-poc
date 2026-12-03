@@ -169,6 +169,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/threads/{id}", s.withUser(s.handleUpdateThread))
 	mux.HandleFunc("DELETE /api/threads/{id}", s.withUser(s.handleDeleteThread))
 	mux.HandleFunc("POST /api/threads/{id}/messages", s.withUser(s.handleSendThreadMessage))
+	mux.HandleFunc("POST /api/threads/{id}/retry", s.withUser(s.handleRetryThread))
 	mux.HandleFunc("GET /api/threads/{id}/events", s.withUser(s.handleThreadEvents))
 	mux.HandleFunc("POST /api/threads/{id}/wake", s.withUser(s.handleWakeThread))
 	mux.HandleFunc("POST /api/threads/{id}/suspend", s.withUser(s.handleSuspendThread))

@@ -227,4 +227,15 @@ func TestThreadsProvidersAndWorkspaceFilesAPI(t *testing.T) {
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("DELETE thread file = %d (%s)", delRec.Code, delRec.Body.String())
 	}
+
+	// Retry on a completed turn returns 400.
+	retryReq := httptest.NewRequest(http.MethodPost, "/api/threads/"+th.ID+"/retry", nil)
+	retryReq.Host = "example.test"
+	retryReq.Header.Set("Origin", "http://example.test")
+	retryReq.AddCookie(adminCookie)
+	retryRec := httptest.NewRecorder()
+	h.ServeHTTP(retryRec, retryReq)
+	if retryRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/threads/{id}/retry on completed = %d, want 400", retryRec.Code)
+	}
 }

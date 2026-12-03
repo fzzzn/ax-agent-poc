@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -166,6 +167,44 @@ func (s *Server) handleSendThreadMessage(w http.ResponseWriter, r *http.Request,
 		case errors.Is(err, auth.ErrInsufficientCredits):
 			writeError(w, http.StatusPaymentRequired, "insufficient credits")
 		case errors.Is(err, threads.ErrInvalidEngine), errors.Is(err, llm.ErrModelNotFound), errors.Is(err, llm.ErrNoProviderEnabled):
+			writeError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"userMessage":      uMsg,
+		"assistantMessage": aMsg,
+	})
+}
+
+func (s *Server) handleRetryThread(w http.ResponseWriter, r *http.Request, user auth.User) {
+	if s.cfg.Threads == nil {
+		writeError(w, http.StatusServiceUnavailable, "threads unavailable")
+		return
+	}
+	var req struct {
+		Model  string `json:"model"`
+		Engine string `json:"engine"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	uMsg, aMsg, err := s.cfg.Threads.RetryTurn(r.Context(), user, r.PathValue("id"), threads.SendMessageInput{
+		Model:  req.Model,
+		Engine: req.Engine,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, threads.ErrThreadNotFound):
+			writeError(w, http.StatusNotFound, "thread not found")
+		case errors.Is(err, threads.ErrTurnActive):
+			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, auth.ErrInsufficientCredits):
+			writeError(w, http.StatusPaymentRequired, "insufficient credits")
+		case errors.Is(err, threads.ErrNothingToRetry), errors.Is(err, threads.ErrInvalidEngine), errors.Is(err, llm.ErrModelNotFound), errors.Is(err, llm.ErrNoProviderEnabled):
 			writeError(w, http.StatusBadRequest, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, err.Error())

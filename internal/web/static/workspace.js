@@ -485,9 +485,9 @@
     }
 
     const nodes = [];
-    for (const msg of ws.messages) {
-      nodes.push(renderMessageCard(msg, eventsByMsg.get(msg.id) || []));
-    }
+    ws.messages.forEach((msg, idx) => {
+      nodes.push(renderMessageCard(msg, eventsByMsg.get(msg.id) || [], idx === ws.messages.length - 1));
+    });
     if (ws.liveMsg && !ws.messages.some((m) => m.id === ws.liveMsg.id)) {
       nodes.push(renderLiveCard(ws.liveMsg));
     }
@@ -495,7 +495,7 @@
     box.scrollTop = box.scrollHeight;
   }
 
-  function renderMessageCard(msg, evs) {
+  function renderMessageCard(msg, evs, isLast = false) {
     const isUser = msg.role === 'user';
     const card = af().h('article', {
       class: `ws-msg ${isUser ? 'is-user' : 'is-assistant'}`,
@@ -538,10 +538,49 @@
       card.append(body);
     }
 
-    if (msg.error) {
-      card.append(af().h('div', { class: 'ws-msg-error', text: msg.error }));
+    const canRetry = !isUser && isLast && (msg.status === 'failed' || msg.status === 'cancelled') && !(ws.selected && ws.selected.activeTurn);
+    if (msg.error || canRetry) {
+      const row = af().h('div', { class: 'ws-msg-error-row' });
+      if (msg.error) {
+        row.append(af().h('div', { class: 'ws-msg-error', text: msg.error }));
+      }
+      if (canRetry) {
+        row.append(af().h('button', {
+          type: 'button',
+          class: 'btn primary small ws-retry-btn',
+          on: { click: () => retryLastTurn() },
+        }, 'Retry'));
+      }
+      card.append(row);
     }
     return card;
+  }
+
+  async function retryLastTurn() {
+    if (!ws.selectedId) return;
+    const engine = $('#ws-engine-select').value || 'builtin';
+    const model = $('#ws-model-select').value || '';
+    $('#ws-send-btn').disabled = true;
+    try {
+      const resp = await af().api(`/api/threads/${encodeURIComponent(ws.selectedId)}/retry`, {
+        method: 'POST',
+        body: JSON.stringify({ engine, model }),
+      });
+      if (resp.assistantMessage) {
+        if (ws.messages.length > 0 && ws.messages[ws.messages.length - 1].role === 'assistant') {
+          ws.messages[ws.messages.length - 1] = resp.assistantMessage;
+        } else {
+          ws.messages.push(resp.assistantMessage);
+        }
+        ws.liveMsg = { id: resp.assistantMessage.id, thinking: '', text: '', tools: new Map() };
+      }
+      $('#ws-stop-btn').hidden = false;
+      renderMessages();
+      af().loadMe();
+    } catch (err) {
+      $('#ws-send-btn').disabled = false;
+      af().showToast(err.message, 'error');
+    }
   }
 
   function renderLiveCard(live) {
